@@ -69,8 +69,11 @@ Invite the bot to the release channel:
 /invite @ChatOps
 ```
 
-Copy the channel ID and set it as `SLACK_CHANNEL_ID` in GitHub Actions. The
-pipeline uses `chat.postMessage` to post approval requests.
+Copy the channel ID and set it as `SLACK_CHANNEL_ID` both in GitHub Actions and
+the bridge environment file. The pipeline and bridge use `chat.postMessage` to
+post release approvals and monitoring alerts. Alertmanager does not need a
+Slack incoming webhook: it sends a bearer-authenticated webhook to the bridge,
+which posts a Block Kit message with an authorized rollback action.
 
 ## 7. Configure GitHub and Slack identities
 

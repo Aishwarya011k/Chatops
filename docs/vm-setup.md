@@ -60,13 +60,13 @@ sudo install -d -m 0750 /var/lib/chatops/staging
 sudo install -d -m 0700 /etc/chatops
 ```
 
-Docker containers run with UID 10001, so provide read/write access for bridge
-state without making it world-readable. One safe approach is to bind the bridge
-directory and set ownership to UID/GID 10001:
+Docker containers run with UID/GID 10001. Give the bridge write access to its
+own state directory, and grant the production tag directory read access through
+group 10001:
 
 ```bash
 sudo chown 10001:10001 /var/lib/chatops/bridge
-sudo chown 10001:10001 /var/lib/chatops/production
+sudo chown root:10001 /var/lib/chatops/production
 sudo chmod 0750 /var/lib/chatops/production
 ```
 
@@ -82,6 +82,7 @@ Example with placeholder values:
 ```dotenv
 SLACK_SIGNING_SECRET=replace-with-slack-signing-secret
 SLACK_BOT_TOKEN=xoxb-replace-with-bot-token
+SLACK_CHANNEL_ID=CXXXXXXXXXX
 SLACK_TEAM_ID=TXXXXXXXX
 APPROVER_IDS=UAPPROVER1,UAPPROVER2
 DEVELOPER_IDS=UDEVELOPER1,UDEVELOPER2
@@ -104,27 +105,10 @@ openssl rand -hex 32
 
 Store the same value in the GitHub `CHATOPS_DISPATCH_HMAC_SECRET` secret.
 
-Start the bridge image after copying it to the VM:
-
-```bash
-docker run -d --name chatops-bridge --restart unless-stopped \
-  --env-file /etc/chatops/bridge.env \
-  -p 127.0.0.1:8080:8080 \
-  --mount type=bind,src=/var/lib/chatops/bridge,dst=/data \
-  --mount type=bind,src=/var/lib/chatops/production,dst=/data/production,readonly \
-  ghcr.io/your-owner/your-repository/chatops-bridge:local
-```
-
-Use the bridge's tagged image or locally built image only through your agreed
-registry process. The example name must match the repository.
-
-Verify the loopback listener:
-
-```bash
-curl --fail http://127.0.0.1:8080/slack/commands
-```
-
-An unsigned request is expected to return HTTP 401.
+The bridge is started together with monitoring in step 7. Use a trusted
+checkout of this repository at `/srv/chatops`; the Compose file builds the
+bridge from `bridge/Dockerfile` and mounts its persistent state directories.
+Do not expose port 8080 directly to the internet.
 
 ## 4. Configure HTTPS
 
@@ -263,21 +247,44 @@ the EC2 security group; no public health URL variables are required.
 
 ## 7. Start monitoring
 
-Run the monitoring stack bound to loopback:
+The monitoring Compose stack starts the bridge, Prometheus, Alertmanager, and
+Grafana. Alertmanager sends authenticated webhooks to the bridge over the
+private Compose network. The bridge posts the notification to Slack and adds an
+interactive rollback button only when production has a current and previous
+image recorded.
+
+```bash
+sudo sh -c 'openssl rand -hex 32 | tr -d "\n" > /etc/chatops/alertmanager_webhook_token'
+sudo chmod 444 /etc/chatops/alertmanager_webhook_token
+sudo install -m 600 /dev/null /etc/chatops/monitoring.env
+sudo nano /etc/chatops/monitoring.env
+```
+
+Set these values in `/etc/chatops/monitoring.env`:
+
+```dotenv
+ALERTMANAGER_WEBHOOK_SECRET_SOURCE=/etc/chatops/alertmanager_webhook_token
+CHATOPS_BRIDGE_ENV_FILE=/etc/chatops/bridge.env
+GRAFANA_ADMIN_USER=admin
+GRAFANA_ADMIN_PASSWORD=replace-with-a-long-random-password
+```
+
+Keep `/etc/chatops` restricted to root; the token file is readable inside only
+the two Compose services that mount it. Ensure the bridge environment file has
+the correct `SLACK_CHANNEL_ID`, bot token, approver/developer IDs, and GitHub
+configuration. Make sure this VM has the latest trusted repository checkout at
+`/srv/chatops`, then start and inspect the stack:
 
 ```bash
 cd /srv/chatops/monitoring
-GRAFANA_ADMIN_PASSWORD='replace-with-long-random-password' docker compose up -d
+sudo docker compose --env-file /etc/chatops/monitoring.env up -d --build
+sudo docker compose --env-file /etc/chatops/monitoring.env ps
+sudo docker compose --env-file /etc/chatops/monitoring.env logs --tail=50 alertmanager chatops-bridge
 ```
 
-Create the Slack webhook file from its example and restrict permissions:
-
-```bash
-install -d -m 700 alertmanager/secrets
-install -m 600 /dev/null alertmanager/secrets/slack_webhook_url
-printf '%s\n' 'https://hooks.slack.com/services/replace' \
-  > alertmanager/secrets/slack_webhook_url
-```
+An unsigned request to `http://127.0.0.1:8080/slack/commands` should receive
+HTTP 401. Alertmanager's webhook path is internal to the Compose network and
+is authenticated using the shared token file.
 
 Grafana and monitoring ports remain local-only. Use SSH tunneling for access:
 
@@ -291,7 +298,8 @@ Open `http://127.0.0.1:3000`.
 
 ```bash
 docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
-docker logs --tail=100 chatops-bridge
+sudo docker compose --env-file /etc/chatops/monitoring.env \
+  -f /srv/chatops/monitoring/docker-compose.yml logs --tail=100 chatops-bridge
 docker logs --tail=100 chatops-production
 sudo cat /var/lib/chatops/production/last_deployed_tag
 sudo cat /var/lib/chatops/production/previous_deployed_tag

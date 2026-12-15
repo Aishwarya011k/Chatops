@@ -6,10 +6,10 @@ published to GHCR, and deployed to staging and production containers on one AWS
 EC2 VM. Slack approval and rollback actions will be handled by a secured Flask
 bridge.
 
-> **Build status:** All 8 phases are complete. The Flask API and tests, GitHub
-> Actions workflows, signed Slack bridge, Ansible deployments, monitoring stack,
-> Slack setup, AWS VM/HTTPS setup, architecture, demo, and troubleshooting
-> guides are implemented.
+> **Implementation status:** All 8 project phases are implemented in the
+> repository. Runtime validation still depends on VM configuration; a separate
+> authorized approver must click the Slack approval button before production
+> can be deployed.
 
 ## Repository structure
 
@@ -37,14 +37,15 @@ bridge.
 │   ├── deploy.yml
 │   └── rollback.yml
 ├── monitoring/
-│   ├── docker-compose.yml            # Prometheus, Alertmanager, and Grafana
+│   ├── docker-compose.yml            # Bridge, Prometheus, Alertmanager, and Grafana
 │   ├── prometheus/
 │   │   ├── prometheus.yml
 │   │   └── alerts.yml
 │   ├── alertmanager/
 │   │   ├── alertmanager.yml
 │   │   └── secrets/
-│   │       └── slack_webhook_url.example
+│   │       └── alertmanager_webhook_token.example
+│   ├── monitoring.env.example
 │   └── grafana/
 │       ├── provisioning/
 │       │   ├── datasources/prometheus.yml
@@ -89,8 +90,9 @@ bridge.
 7. Slack and AWS VM setup — complete
 8. Demo script and troubleshooting — complete
 
-The project is intentionally being built phase by phase; later phases will add
-the deployment playbooks, monitoring, and operator setup documentation.
+The deployment playbooks, monitoring configuration, and operator documentation
+are included. Follow the VM setup guide to start the bridge and monitoring
+stack; production deployment remains protected by the four-eyes approval.
 
 ## Pipeline behavior
 
@@ -116,9 +118,9 @@ the deployment playbooks, monitoring, and operator setup documentation.
   release to a Slack user and fails closed if it cannot establish that identity
   before applying the four-eyes rule.
 - The production version shown in the approval comes from
-  `/var/lib/chatops/production/last_deployed_tag` on the VM. The Ansible phase
-  will create and update this state file; the bridge reads it to guard rollback
-  against stale monitoring alerts.
+  `/var/lib/chatops/production/last_deployed_tag` on the VM. Ansible creates and
+  updates the state files; the bridge reads them to guard rollback against
+  stale alerts and to avoid offering rollback before a previous image exists.
 
 The workflows expect these GitHub Actions secrets: `SLACK_BOT_TOKEN`,
 `SLACK_CHANNEL_ID`, `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
@@ -182,8 +184,10 @@ uncommitted environment file on the VM):
 | Variable | Purpose |
 | --- | --- |
 | `SLACK_SIGNING_SECRET` | Verify Slack request signatures. |
-| `SLACK_BOT_TOKEN` | Update the original approval/alert message. |
+| `SLACK_BOT_TOKEN` | Post and update approval and monitoring messages. |
+| `SLACK_CHANNEL_ID` | Channel where release approvals and monitoring alerts are posted. |
 | `SLACK_TEAM_ID` | Accept requests only from this Slack workspace. |
+| `ALERTMANAGER_WEBHOOK_SECRET_FILE` | Mounted secret path used to authenticate Alertmanager; defaults to `/run/secrets/alertmanager_webhook_token`. |
 | `APPROVER_IDS` | Comma-separated Slack IDs allowed to approve/reject. |
 | `DEVELOPER_IDS` | Comma-separated Slack IDs allowed to run pipelines/deploy staging/rollback. |
 | `GITHUB_SLACK_USER_MAP` | JSON mapping GitHub usernames/emails to Slack IDs for the four-eyes check. |
@@ -199,27 +203,23 @@ uncommitted environment file on the VM):
 The approver and developer lists must be non-empty and disjoint. Never put
 tokens in this README or commit the bridge environment file.
 
-Build the bridge image from the repository root:
+Build the bridge image from the repository root for a local test:
 
 ```bash
 docker build -f bridge/Dockerfile -t chatops-bridge:local .
 ```
 
-On the VM, store the environment file with restricted permissions and publish
-the container only on localhost. A TLS reverse proxy or secure tunnel should
-expose the `/slack/interactions` and `/slack/commands` endpoints over HTTPS:
+On the VM, the monitoring Compose stack also runs the bridge so Alertmanager
+can reach it over the private Compose network. Caddy exposes only the Slack
+endpoints on HTTPS; port 8080 remains bound to localhost:
 
 ```bash
-docker run -d --name chatops-bridge --restart unless-stopped \
-  --env-file /etc/chatops/bridge.env \
-  -p 127.0.0.1:8080:8080 \
-  --mount type=bind,src=/var/lib/chatops/bridge,dst=/data \
-  --mount type=bind,src=/var/lib/chatops/production,dst=/data/production,readonly \
-  chatops-bridge:local
+cd /srv/chatops/monitoring
+docker compose --env-file /etc/chatops/monitoring.env up -d --build
 ```
 
-The VM setup phase will create these directories and configure HTTPS routing.
-Do not expose port 8080 directly to the internet.
+The Compose stack mounts the same protected Alertmanager bearer-token file into
+Alertmanager and the bridge. Do not expose port 8080 directly to the internet.
 
 ## Ansible deployments
 
@@ -270,27 +270,31 @@ Docker Compose stack exposes local-only ports for Prometheus (`9090`),
 Alertmanager (`9093`), and Grafana (`3000`). Grafana is provisioned with
 Prometheus and the ChatOps request, error, latency, and availability dashboard.
 
-Create the Slack webhook secret before starting the stack:
+Create a random, shared bearer-token file for the internal Alertmanager-to-bridge
+request and a protected Compose environment file:
 
 ```bash
-install -d -m 700 monitoring/alertmanager/secrets
-cp monitoring/alertmanager/secrets/slack_webhook_url.example \
-  monitoring/alertmanager/secrets/slack_webhook_url
-chmod 600 monitoring/alertmanager/secrets/slack_webhook_url
+sudo install -d -m 700 /etc/chatops
+sudo sh -c 'openssl rand -hex 32 | tr -d "\n" > /etc/chatops/alertmanager_webhook_token'
+sudo chmod 444 /etc/chatops/alertmanager_webhook_token
+sudo install -m 600 monitoring/monitoring.env.example /etc/chatops/monitoring.env
 ```
 
-Replace the placeholder in `slack_webhook_url` with the Slack incoming webhook
-URL. This file is ignored by Git. Replace `chatops.example.com` in
-`alerts.yml` and `alertmanager.yml` with the HTTPS hostname used by the bridge
-and Slack.
+Keep `/etc/chatops` restricted to root. Configure
+`/etc/chatops/monitoring.env` with a strong `GRAFANA_ADMIN_PASSWORD`. The bridge
+environment file must include `SLACK_CHANNEL_ID` and the Slack bot token. The
+bridge posts alert messages through Slack's API and adds a real Block Kit
+rollback button for firing production alerts when a production tag is recorded.
+The button uses the same signed Slack interaction path and developer allow-list
+as `/rollback`; stale alerts cannot roll back a newer production version.
 
-Start and inspect the monitoring stack:
+Build, start, and inspect the monitoring/bridge stack:
 
 ```bash
-cd monitoring
-GRAFANA_ADMIN_PASSWORD='use-a-long-random-password' docker compose up -d
-docker compose ps
-docker compose logs --tail=50 alertmanager
+cd /srv/chatops/monitoring
+docker compose --env-file /etc/chatops/monitoring.env up -d --build
+docker compose --env-file /etc/chatops/monitoring.env ps
+docker compose --env-file /etc/chatops/monitoring.env logs --tail=50 alertmanager chatops-bridge
 ```
 
 The alert rules cover:
@@ -299,11 +303,9 @@ The alert rules cover:
 - `ChatOpsErrorRateHigh`: HTTP 4xx/5xx error rate above 5% for 2 minutes.
 - `ChatOpsLatencyHigh`: p95 request latency above 1 second for 2 minutes.
 
-Alertmanager sends firing and resolved notices to Slack. The Slack notice
-contains a Rollback production action that links to the HTTPS bridge hostname.
-For an actual executable Slack rollback button, Alertmanager should forward to
-the Slack bridge or an HTTPS Slack app action endpoint; the bridge already
-enforces developer authorization and dispatches the signed rollback workflow.
+Alertmanager sends authenticated firing and resolved webhooks to the bridge.
+The bridge posts them to the configured Slack channel and only adds a rollback
+button for a firing production alert with a current and previous production SHA.
 
 ## Slack and VM setup
 

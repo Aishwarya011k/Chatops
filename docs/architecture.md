@@ -28,8 +28,9 @@ flowchart LR
     Prom[Prometheus] -->|scrape /metrics| Staging
     Prom -->|scrape /metrics| Prod
     Prom -->|fire alerts| AM[Alertmanager]
-    AM -->|incoming webhook| Slack
-    Slack -->|rollback button| Caddy
+    AM -->|authenticated internal webhook| Bridge
+    Bridge -->|Block Kit alert and rollback button| Slack
+    Slack -->|signed rollback interaction| Caddy
     Caddy --> Bridge
     Bridge -->|signed workflow_dispatch| GHA
     GHA -->|Ansible rollback| VM

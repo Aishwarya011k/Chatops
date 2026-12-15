@@ -8,4 +8,4 @@ __pycache__/
 .coverage
 htmlcov/
 *.egg-info/
-monitoring/alertmanager/secrets/slack_webhook_url
+monitoring/alertmanager/secrets/alertmanager_webhook_token

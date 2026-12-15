@@ -23,6 +23,14 @@
           - ghcr_repository is match('^[^/]+/[^/]+$')
         fail_msg: "Rollback requires GHCR credentials and a repository name."
 
+    - name: Ensure production state is readable by the bridge
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        owner: root
+        group: "10001"
+        mode: "0750"
+
     - name: Check for a previous deployed tag
       ansible.builtin.stat:
         path: "{{ previous_tag_file }}"
@@ -127,12 +135,16 @@
       ansible.builtin.copy:
         dest: "{{ current_tag_file }}"
         content: "{{ rollback_tag }}\n"
+        owner: root
+        group: "10001"
         mode: "0640"
 
     - name: Record the replacement previous tag
       ansible.builtin.copy:
         dest: "{{ previous_tag_file }}"
         content: "{{ current_tag }}\n"
+        owner: root
+        group: "10001"
         mode: "0640"
 
   post_tasks:

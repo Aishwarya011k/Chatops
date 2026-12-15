@@ -11,7 +11,6 @@ groups:
         annotations:
           summary: "ChatOps application is down"
           description: "Target {{ $labels.instance }} in {{ $labels.environment }} has been unreachable for 1 minute."
-          rollback_url: "https://chatops.example.com/slack/commands"
 
       - alert: ChatOpsErrorRateHigh
         expr: |
@@ -27,7 +26,6 @@ groups:
         annotations:
           summary: "ChatOps HTTP error rate is above 5%"
           description: "The {{ $labels.environment }} error rate is {{ $value | humanizePercentage }} over 5 minutes."
-          rollback_url: "https://chatops.example.com/slack/commands"
 
       - alert: ChatOpsLatencyHigh
         expr: |
@@ -42,4 +40,3 @@ groups:
         annotations:
           summary: "ChatOps p95 latency is above 1 second"
           description: "The {{ $labels.environment }} p95 latency is {{ $value | humanizeDuration }}."
-          rollback_url: "https://chatops.example.com/slack/commands"

@@ -139,10 +139,32 @@ docker compose logs --tail=100 prometheus
 
 ## Alertmanager does not notify Slack
 
-- Confirm `alertmanager/secrets/slack_webhook_url` exists and is mode 600.
-- Replace the example URL with the real incoming webhook.
-- Restart Alertmanager.
-- Inspect the Alertmanager log for notification errors.
+- Confirm `/etc/chatops/alertmanager_webhook_token` exists and is mounted into
+  both the `alertmanager` and `chatops-bridge` services.
+- Confirm `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` in
+  `/etc/chatops/bridge.env` belong to the same Slack workspace, and that the
+  bot is a member of that channel.
+- Inspect both sides of the internal webhook:
+
+  ```bash
+  sudo docker compose --env-file /etc/chatops/monitoring.env \
+    -f /srv/chatops/monitoring/docker-compose.yml logs --tail=100 alertmanager chatops-bridge
+  ```
+
+- An Alertmanager webhook response of `401` means the shared bearer-token file
+  is missing or differs between the services.
+- A Slack API `not_in_channel` error means the bot must be invited to the
+  channel matching `SLACK_CHANNEL_ID`.
+
+## Production rollback button is missing
+
+- A rollback button is shown only for firing production alerts when both a
+  current and a previous production SHA are recorded.
+- The first production deployment has no previous image, so rollback is not
+  available yet.
+- Check `/var/lib/chatops/production/last_deployed_tag` and
+  `/var/lib/chatops/production/previous_deployed_tag`; the bridge needs
+  read-only access to both files.
 
 Use an SSH tunnel to open `http://127.0.0.1:9093`.
 

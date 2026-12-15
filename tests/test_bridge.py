@@ -37,7 +37,9 @@ def make_app(tmp_path, **overrides):
         "TESTING": True,
         "SLACK_SIGNING_SECRET": SIGNING_SECRET,
         "SLACK_BOT_TOKEN": "xoxb-test-token",
+        "SLACK_CHANNEL_ID": "CCHATOPS1",
         "SLACK_TEAM_ID": "TCHATOPS1",
+        "ALERTMANAGER_WEBHOOK_SECRET": "test-alertmanager-secret",
         "APPROVER_IDS": "UAPPROVER,UAPPROVER2",
         "DEVELOPER_IDS": "UDEVELOPER",
         "GITHUB_SLACK_USER_MAP": {"dev-github": "UAPPROVER"},
@@ -365,6 +367,7 @@ def test_developer_command_dispatches_pipeline_and_audits(tmp_path, monkeypatch)
 def test_rollback_command_dispatches_saved_production_tag(tmp_path, monkeypatch):
     client = make_app(tmp_path).test_client()
     (tmp_path / "last_deployed_tag").write_text(PREVIOUS_SHA)
+    (tmp_path / "previous_deployed_tag").write_text(COMMIT_SHA)
     calls = []
     install_fake_apis(monkeypatch, calls)
 
@@ -408,7 +411,149 @@ def test_stale_alert_rollback_is_denied(tmp_path, monkeypatch):
     assert read_audit(tmp_path / "audit.jsonl")[-1]["outcome"] == "denied:stale_alert"
 
 
+def test_alertmanager_posts_production_rollback_button(tmp_path, monkeypatch):
+    client = make_app(tmp_path).test_client()
+    (tmp_path / "last_deployed_tag").write_text(COMMIT_SHA)
+    (tmp_path / "previous_deployed_tag").write_text(PREVIOUS_SHA)
+    calls = []
+    install_fake_apis(monkeypatch, calls)
+
+    response = client.post(
+        "/alertmanager/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "labels": {
+                        "alertname": "ChatOpsErrorRateHigh",
+                        "environment": "production",
+                        "severity": "warning",
+                    },
+                    "annotations": {
+                        "summary": "Production error rate is high.",
+                        "description": "Error rate is above the configured limit.",
+                    },
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-alertmanager-secret"},
+    )
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    message = json.loads(calls[0].data)
+    assert message["channel"] == "CCHATOPS1"
+    rollback = message["blocks"][-1]
+    assert rollback["type"] == "actions"
+    button = rollback["elements"][0]
+    assert button["action_id"] == "rollback_production"
+    assert json.loads(button["value"]) == {
+        "image_tag": COMMIT_SHA,
+        "commit_sha": COMMIT_SHA,
+    }
+    interaction = signed_post(
+        client,
+        "/slack/interactions",
+        interaction_form(
+            "UDEVELOPER",
+            button["action_id"],
+            json.loads(button["value"]),
+        ),
+    )
+    assert interaction.status_code == 200
+    assert "Rollback started" in interaction.json["text"]
+    assert len(calls) == 3
+    dispatch = json.loads(calls[1].data)
+    assert dispatch["inputs"]["operation"] == "rollback"
+    assert dispatch["inputs"]["commit_sha"] == COMMIT_SHA
+    updated_message = json.loads(calls[2].data)
+    assert updated_message["channel"] == "CCHATOPS1"
+    assert all(block["type"] != "actions" for block in updated_message["blocks"])
+    audit = read_audit(tmp_path / "audit.jsonl")
+    assert audit[-1]["outcome"] == "rollback_dispatched"
+    assert audit[-1]["build"] == COMMIT_SHA
+
+
+def test_alertmanager_rejects_bad_token_and_audits(tmp_path, monkeypatch):
+    client = make_app(tmp_path).test_client()
+    calls = []
+    install_fake_apis(monkeypatch, calls)
+
+    response = client.post(
+        "/alertmanager/webhook",
+        json={"status": "firing", "alerts": []},
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+
+    assert response.status_code == 401
+    assert calls == []
+    audit = read_audit(tmp_path / "audit.jsonl")
+    assert audit[-1]["outcome"] == "denied:invalid_alertmanager_token"
+
+
+def test_alertmanager_omits_rollback_when_production_tag_is_missing(tmp_path, monkeypatch):
+    client = make_app(tmp_path).test_client()
+    calls = []
+    install_fake_apis(monkeypatch, calls)
+
+    response = client.post(
+        "/alertmanager/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "labels": {"environment": "production"},
+                    "annotations": {"summary": "Application down."},
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-alertmanager-secret"},
+    )
+
+    assert response.status_code == 200
+    message = json.loads(calls[0].data)
+    assert all(block["type"] != "actions" for block in message["blocks"])
+
+
+def test_rollback_command_without_previous_tag_does_not_dispatch(tmp_path, monkeypatch):
+    client = make_app(tmp_path).test_client()
+    (tmp_path / "last_deployed_tag").write_text(COMMIT_SHA)
+    calls = []
+    install_fake_apis(monkeypatch, calls)
+
+    response = signed_post(
+        client,
+        "/slack/commands",
+        {
+            "command": "/rollback",
+            "user_id": "UDEVELOPER",
+            "user_name": "Developer",
+            "team_id": "TCHATOPS1",
+            "text": "",
+        },
+    )
+
+    assert "No previous production image is recorded" in response.json["text"]
+    assert calls == []
+    assert read_audit(tmp_path / "audit.jsonl")[-1]["outcome"] == (
+        "denied:missing_previous_production_tag"
+    )
+
+
 def test_create_app_requires_separate_roles_and_valid_settings(tmp_path):
     with pytest.raises(RuntimeError, match="must be separate"):
         make_app(tmp_path, DEVELOPER_IDS="UAPPROVER")
+
+
+def test_create_app_reads_alertmanager_webhook_secret_file(tmp_path):
+    secret_file = tmp_path / "alertmanager_webhook_token"
+    secret_file.write_text("test-secret-from-mounted-file\n")
+
+    app = make_app(
+        tmp_path,
+        ALERTMANAGER_WEBHOOK_SECRET="",
+        ALERTMANAGER_WEBHOOK_SECRET_FILE=str(secret_file),
+    )
+
+    assert app.config["ALERTMANAGER_WEBHOOK_SECRET"] == "test-secret-from-mounted-file"
 

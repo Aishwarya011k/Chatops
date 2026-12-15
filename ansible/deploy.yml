@@ -40,6 +40,8 @@
       ansible.builtin.file:
         path: "{{ state_directory }}"
         state: directory
+        owner: root
+        group: "10001"
         mode: "0750"
 
     - name: Read the current production tag
@@ -158,6 +160,8 @@
           ansible.builtin.copy:
             dest: "{{ production_previous_tag_file }}"
             content: "{{ previous_tag }}\n"
+            owner: root
+            group: "10001"
             mode: "0640"
 
         - name: Record production current tag
@@ -165,6 +169,8 @@
           ansible.builtin.copy:
             dest: "{{ production_current_tag_file }}"
             content: "{{ image_tag }}\n"
+            owner: root
+            group: "10001"
             mode: "0640"
 
       rescue:

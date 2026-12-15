@@ -2,7 +2,7 @@ global:
   resolve_timeout: 5m
 
 route:
-  receiver: slack-chatops
+  receiver: chatops-bridge
   group_by:
     - alertname
     - environment
@@ -11,21 +11,11 @@ route:
   repeat_interval: 2h
 
 receivers:
-  - name: slack-chatops
-    slack_configs:
-      - api_url_file: /run/secrets/slack_webhook_url
+  - name: chatops-bridge
+    webhook_configs:
+      - url: http://chatops-bridge:8080/alertmanager/webhook
         send_resolved: true
-        title: '{{ if eq .Status "firing" }}ChatOps alert firing{{ else }}ChatOps alert resolved{{ end }}'
-        text: |
-          {{ range .Alerts }}
-          *{{ .Annotations.summary }}*
-          {{ .Annotations.description }}
-          Environment: `{{ .Labels.environment }}`
-          Severity: `{{ .Labels.severity }}`
-          Rollback: {{ .Annotations.rollback_url }}
-          {{ end }}
-        actions:
-          - type: button
-            text: "Rollback production"
-            url: "https://chatops.example.com/slack/commands"
-            style: danger
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/alertmanager_webhook_token

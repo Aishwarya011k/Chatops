@@ -42,7 +42,13 @@ def _environment_config() -> dict[str, Any]:
     return {
         "SLACK_SIGNING_SECRET": os.getenv("SLACK_SIGNING_SECRET", ""),
         "SLACK_BOT_TOKEN": os.getenv("SLACK_BOT_TOKEN", ""),
+        "SLACK_CHANNEL_ID": os.getenv("SLACK_CHANNEL_ID", ""),
         "SLACK_TEAM_ID": os.getenv("SLACK_TEAM_ID", ""),
+        "ALERTMANAGER_WEBHOOK_SECRET": os.getenv("ALERTMANAGER_WEBHOOK_SECRET", ""),
+        "ALERTMANAGER_WEBHOOK_SECRET_FILE": os.getenv(
+            "ALERTMANAGER_WEBHOOK_SECRET_FILE",
+            "/run/secrets/alertmanager_webhook_token",
+        ),
         "APPROVER_IDS": os.getenv("APPROVER_IDS", ""),
         "DEVELOPER_IDS": os.getenv("DEVELOPER_IDS", ""),
         "GITHUB_SLACK_USER_MAP": os.getenv("GITHUB_SLACK_USER_MAP", ""),
@@ -705,6 +711,28 @@ def _read_current_production_tag(app: Flask) -> str:
     return _parse_sha(tag, "current production tag")
 
 
+def _read_previous_production_tag(app: Flask) -> str:
+    path = Path(app.config["PRODUCTION_TAG_FILE"]).with_name("previous_deployed_tag")
+    try:
+        tag = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError as error:
+        raise BridgeError(
+            "No previous production image is recorded, so rollback cannot be started.",
+            outcome="denied:missing_previous_production_tag",
+        ) from error
+    except OSError as error:
+        raise BridgeError(
+            "The previous production tag state could not be read.",
+            outcome="production_tag_read_failed",
+        ) from error
+    if tag in {"", "none"}:
+        raise BridgeError(
+            "No previous production image is recorded, so rollback cannot be started.",
+            outcome="denied:missing_previous_production_tag",
+        )
+    return _parse_sha(tag, "previous production tag")
+
+
 def _validate_alert_version(value: Mapping[str, Any], current_tag: str) -> None:
     alert_tag = value.get("image_tag") or value.get("commit_sha")
     if alert_tag is None:
@@ -862,6 +890,12 @@ def _execute_rollback(
     current_tag = _read_current_production_tag(app)
     if value:
         _validate_alert_version(value, current_tag)
+    previous_tag = _read_previous_production_tag(app)
+    if previous_tag == current_tag:
+        raise BridgeError(
+            "The previous production image matches the current image; rollback is unavailable.",
+            outcome="denied:invalid_previous_production_tag",
+        )
     if channel_id and message_ts:
         _reserve_decision(
             app,
@@ -918,6 +952,182 @@ def _execute_rollback(
             outcome="rollback_dispatched",
         )
     return text, "rollback_dispatched", current_tag
+
+
+def _post_alertmanager_notification(app: Flask, payload: Mapping[str, Any]) -> str:
+    status = payload.get("status")
+    alerts = payload.get("alerts")
+    if (
+        not isinstance(status, str)
+        or status not in {"firing", "resolved"}
+        or not isinstance(alerts, list)
+        or not alerts
+    ):
+        raise BridgeError(
+            "Alertmanager payload must contain a firing/resolved status and alerts.",
+            outcome="denied:invalid_alertmanager_payload",
+            status_code=400,
+        )
+
+    valid_alerts = [alert for alert in alerts if isinstance(alert, dict)]
+    if len(valid_alerts) != len(alerts):
+        raise BridgeError(
+            "Alertmanager payload contains an invalid alert.",
+            outcome="denied:invalid_alertmanager_payload",
+            status_code=400,
+        )
+
+    production_firing_alert = any(
+        alert.get("status", status) == "firing"
+        and (alert.get("labels") or {}).get("environment") == "production"
+        for alert in valid_alerts
+        if isinstance(alert.get("labels") or {}, dict)
+    )
+    production_tag = ""
+    rollback_available = False
+    if production_firing_alert:
+        tag_path = Path(app.config["PRODUCTION_TAG_FILE"])
+        try:
+            production_tag = tag_path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise BridgeError(
+                "The production tag state could not be read for the alert.",
+                outcome="production_tag_read_failed",
+                status_code=500,
+            ) from error
+        if production_tag:
+            production_tag = _parse_sha(production_tag, "current production tag")
+            try:
+                previous_tag = _read_previous_production_tag(app)
+            except BridgeError as error:
+                if error.outcome != "denied:missing_previous_production_tag":
+                    raise
+            else:
+                rollback_available = previous_tag != production_tag
+
+    heading = f"*ChatOps monitoring alert: {status.upper()}*"
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": heading},
+        }
+    ]
+    fallback_lines = [f"ChatOps monitoring alert: {status.upper()}"]
+    for alert in valid_alerts[:10]:
+        labels = alert.get("labels") or {}
+        annotations = alert.get("annotations") or {}
+        if not isinstance(labels, dict) or not isinstance(annotations, dict):
+            raise BridgeError(
+                "Alertmanager alert labels and annotations must be objects.",
+                outcome="denied:invalid_alertmanager_payload",
+                status_code=400,
+            )
+        alert_name = str(labels.get("alertname") or "Unnamed alert")[:128]
+        environment = str(labels.get("environment") or "unknown")[:64]
+        severity = str(labels.get("severity") or "unspecified")[:32]
+        summary = str(annotations.get("summary") or "No summary provided.")[:500]
+        description = str(annotations.get("description") or "")[:700]
+        text = (
+            f"*{_escape_slack_text(alert_name)}* · "
+            f"{_escape_slack_text(severity)} · "
+            f"{_escape_slack_text(environment)}\n"
+            f"{_escape_slack_text(summary)}"
+        )
+        if description:
+            text += f"\n{_escape_slack_text(description)}"
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": text},
+            }
+        )
+        fallback_lines.append(
+            f"{alert_name} ({severity}, {environment}): {summary}"
+        )
+
+    if len(valid_alerts) > 10:
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": f"{len(valid_alerts) - 10} additional alerts omitted.",
+                    }
+                ],
+            }
+        )
+
+    if production_tag:
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": f"Production image at alert time: `{production_tag}`",
+                    }
+                ],
+            }
+        )
+        if rollback_available:
+            rollback_value = json.dumps(
+                {"image_tag": production_tag, "commit_sha": production_tag},
+                separators=(",", ":"),
+            )
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": "monitoring_rollback",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "action_id": "rollback_production",
+                            "style": "danger",
+                            "text": {"type": "plain_text", "text": "Rollback production"},
+                            "value": rollback_value,
+                        }
+                    ],
+                }
+            )
+        else:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "mrkdwn",
+                            "text": "Rollback is unavailable because no previous production image is recorded.",
+                        }
+                    ],
+                }
+            )
+        fallback_lines.append(f"Production version at alert time: {production_tag}")
+    elif production_firing_alert:
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": "Rollback is unavailable because no current production image is recorded.",
+                    }
+                ],
+            }
+        )
+
+    _slack_api(
+        app,
+        "chat.postMessage",
+        {
+            "channel": app.config["SLACK_CHANNEL_ID"],
+            "text": "\n".join(fallback_lines)[:3000],
+            "blocks": blocks,
+        },
+    )
+    return production_tag
 
 
 def _process_interaction(
@@ -1022,10 +1232,23 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
     if config:
         app.config.update(config)
 
+    if not app.config["ALERTMANAGER_WEBHOOK_SECRET"]:
+        secret_path = Path(app.config["ALERTMANAGER_WEBHOOK_SECRET_FILE"])
+        try:
+            app.config["ALERTMANAGER_WEBHOOK_SECRET"] = secret_path.read_text(
+                encoding="utf-8"
+            ).strip()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise RuntimeError("Could not read the Alertmanager webhook secret file.") from error
+
     required_settings = (
         "SLACK_SIGNING_SECRET",
         "SLACK_BOT_TOKEN",
+        "SLACK_CHANNEL_ID",
         "SLACK_TEAM_ID",
+        "ALERTMANAGER_WEBHOOK_SECRET",
         "GITHUB_TOKEN",
         "GITHUB_OWNER",
         "GITHUB_REPO",
@@ -1053,6 +1276,11 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
         or not SLACK_ID_PATTERN.fullmatch(app.config["SLACK_TEAM_ID"])
     ):
         raise RuntimeError("SLACK_TEAM_ID is invalid.")
+    if (
+        not isinstance(app.config["SLACK_CHANNEL_ID"], str)
+        or not re.fullmatch(r"[CG][A-Z0-9]{2,31}", app.config["SLACK_CHANNEL_ID"])
+    ):
+        raise RuntimeError("SLACK_CHANNEL_ID is invalid.")
     _validate_https_url(app.config["GITHUB_API_URL"], "GITHUB_API_URL")
     _validate_https_url(app.config["SLACK_API_URL"], "SLACK_API_URL")
     _initialize_database(app.config["AUDIT_DB_PATH"])
@@ -1224,5 +1452,78 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
             outcome=outcome,
         )
         return _slack_reply(message)
+
+    @app.post("/alertmanager/webhook")
+    def alertmanager_webhook():
+        expected = f"Bearer {app.config['ALERTMANAGER_WEBHOOK_SECRET']}"
+        supplied = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied, expected):
+            _audit(
+                app,
+                user_id="alertmanager",
+                user_name="",
+                action="alertmanager_notification",
+                build="",
+                outcome="denied:invalid_alertmanager_token",
+            )
+            return jsonify(error="Unauthorized."), 401
+        if not request.is_json:
+            _audit(
+                app,
+                user_id="alertmanager",
+                user_name="",
+                action="alertmanager_notification",
+                build="",
+                outcome="denied:invalid_alertmanager_content_type",
+            )
+            return jsonify(error="Expected an Alertmanager JSON payload."), 415
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            _audit(
+                app,
+                user_id="alertmanager",
+                user_name="",
+                action="alertmanager_notification",
+                build="",
+                outcome="denied:invalid_alertmanager_payload",
+            )
+            return jsonify(error="Invalid Alertmanager JSON payload."), 400
+        try:
+            production_tag = _post_alertmanager_notification(app, payload)
+        except BridgeError as error:
+            _audit(
+                app,
+                user_id="alertmanager",
+                user_name="",
+                action="alertmanager_notification",
+                build="",
+                outcome=error.outcome,
+            )
+            status_code = error.status_code
+            if status_code == 200:
+                status_code = (
+                    502 if error.outcome.startswith("slack_") else
+                    400 if error.outcome.startswith("denied:") else 500
+                )
+            return jsonify(error=error.message), status_code
+        except (TimeoutError, URLError):
+            _audit(
+                app,
+                user_id="alertmanager",
+                user_name="",
+                action="alertmanager_notification",
+                build="",
+                outcome="slack_notification_failed",
+            )
+            return jsonify(error="Slack notification failed."), 502
+        _audit(
+            app,
+            user_id="alertmanager",
+            user_name="",
+            action="alertmanager_notification",
+            build=production_tag,
+            outcome="notification_posted",
+        )
+        return jsonify(status="ok"), 200
 
     return app
