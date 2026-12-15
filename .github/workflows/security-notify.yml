@@ -1,0 +1,117 @@
+name: Notify Trivy gate failures
+
+on:
+  workflow_run:
+    workflows:
+      - ChatOps CI/CD
+    types:
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  notify:
+    name: Notify trusted release scan failures
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find Trivy report artifact
+        id: artifact
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const runId = context.payload.workflow_run.id;
+            const { owner, repo } = context.repo;
+            const result = await github.rest.actions.listWorkflowRunArtifacts({
+              owner,
+              repo,
+              run_id: runId,
+            });
+            const expected = `trivy-report-${runId}`;
+            const artifact = result.data.artifacts.find(
+              (item) => item.name === expected && !item.expired,
+            );
+            core.setOutput("found", artifact ? "true" : "false");
+      - name: Download Trivy report
+        if: steps.artifact.outputs.found == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: trivy-report-${{ github.event.workflow_run.id }}
+          path: trivy-report
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check whether Trivy blocked the release
+        id: report
+        if: steps.artifact.outputs.found == 'true'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("trivy-report/trivy-summary.json")
+          if path.is_file():
+              report = json.loads(path.read_text(encoding="utf-8"))
+          else:
+              report = {
+                  "blocked": False,
+                  "image_critical": 0,
+                  "image_high": 0,
+                  "fs_critical": 0,
+                  "fs_high": 0,
+                  "commit_sha": "",
+              }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"blocked={str(report['blocked']).lower()}\n")
+              for key in ("image_critical", "image_high", "fs_critical", "fs_high"):
+                  output.write(f"{key}={report[key]}\n")
+              output.write(f"commit_sha={report['commit_sha']}\n")
+          PY
+      - name: Post Trivy failure to Slack
+        if: steps.report.outputs.blocked == 'true'
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          IMAGE_CRITICAL: ${{ steps.report.outputs.image_critical }}
+          IMAGE_HIGH: ${{ steps.report.outputs.image_high }}
+          FS_CRITICAL: ${{ steps.report.outputs.fs_critical }}
+          FS_HIGH: ${{ steps.report.outputs.fs_high }}
+          COMMIT_SHA: ${{ steps.report.outputs.commit_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          token = os.environ["SLACK_BOT_TOKEN"]
+          channel = os.environ["SLACK_CHANNEL_ID"]
+          if not token or not channel:
+              raise RuntimeError("SLACK_BOT_TOKEN and SLACK_CHANNEL_ID must be configured.")
+
+          text = (
+              f"Trivy blocked `{os.environ['COMMIT_SHA'][:12]}`: "
+              f"image CRITICAL {os.environ['IMAGE_CRITICAL']}, "
+              f"HIGH {os.environ['IMAGE_HIGH']}; "
+              f"dependency manifests CRITICAL {os.environ['FS_CRITICAL']}, "
+              f"HIGH {os.environ['FS_HIGH']}. "
+              f"<{os.environ['RUN_URL']}|View workflow run>."
+          )
+          body = json.dumps({"channel": channel, "text": text}).encode()
+          request = urllib.request.Request(
+              "https://slack.com/api/chat.postMessage",
+              data=body,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json; charset=utf-8",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=15) as response:
+              result = json.load(response)
+          if not result.get("ok"):
+              raise RuntimeError(f"Slack rejected the Trivy failure notice: {result.get('error')}")
+          PY

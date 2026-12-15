@@ -1,0 +1,12 @@
+.git
+.pytest_cache
+.coverage
+__pycache__
+*.py[cod]
+.venv
+venv
+tests
+.env
+.env.*
+*.pem
+*.key

@@ -1,0 +1,226 @@
+---
+- name: Deploy a containerized ChatOps application
+  hosts: chatops
+  become: true
+  gather_facts: false
+
+  vars:
+    ghcr_registry: ghcr.io
+    staging_container_name: chatops-staging
+    production_container_name: chatops-production
+    staging_host_port: 5001
+    production_host_port: 5000
+    state_dir: /var/lib/chatops
+    production_state_dir: "{{ state_dir }}/production"
+    production_previous_tag_file: "{{ production_state_dir }}/previous_deployed_tag"
+    production_current_tag_file: "{{ production_state_dir }}/last_deployed_tag"
+
+  pre_tasks:
+    - name: Validate deploy inputs
+      ansible.builtin.assert:
+        that:
+          - image_tag is match('^[0-9a-f]{40}$')
+          - ghcr_username is string
+          - ghcr_username | length > 0
+          - ghcr_token is string
+          - ghcr_token | length > 0
+          - ghcr_repository is match('^[^/]+/[^/]+$')
+          - image_ref is string
+          - image_ref | length > 0
+        fail_msg: "The deploy requires a lowercase 40-character image tag and GHCR credentials."
+
+    - name: Set environment-specific deployment values
+      ansible.builtin.set_fact:
+        container_name: "{{ production_container_name if inventory_hostname in groups['production'] else staging_container_name }}"
+        host_port: "{{ production_host_port if inventory_hostname in groups['production'] else staging_host_port }}"
+        state_directory: "{{ production_state_dir if inventory_hostname in groups['production'] else state_dir + '/staging' }}"
+
+  tasks:
+    - name: Create application state directories
+      ansible.builtin.file:
+        path: "{{ state_directory }}"
+        state: directory
+        mode: "0750"
+
+    - name: Read the current production tag
+      when: inventory_hostname in groups['production']
+      block:
+        - name: Check for current production tag
+          ansible.builtin.stat:
+            path: "{{ production_current_tag_file }}"
+          register: current_tag_stat
+
+        - name: Read current production tag
+          ansible.builtin.slurp:
+            src: "{{ production_current_tag_file }}"
+          when: current_tag_stat.stat.exists
+          register: current_tag_slurp
+
+        - name: Set previous production tag
+          ansible.builtin.set_fact:
+            previous_tag: "{{ (current_tag_slurp.content | b64decode | trim) if current_tag_stat.stat.exists else 'none' }}"
+
+    - name: Read the current staging tag
+      when: inventory_hostname in groups['staging']
+      ansible.builtin.stat:
+        path: "{{ state_directory }}/last_deployed_tag"
+      register: staging_tag_stat
+
+    - name: Read current staging tag
+      when:
+        - inventory_hostname in groups['staging']
+        - staging_tag_stat.stat.exists
+      ansible.builtin.slurp:
+        src: "{{ state_directory }}/last_deployed_tag"
+      register: staging_tag_slurp
+
+    - name: Set staging previous tag
+      when: inventory_hostname in groups['staging']
+      ansible.builtin.set_fact:
+        previous_tag: "{{ (staging_tag_slurp.content | b64decode | trim) if staging_tag_stat.stat.exists else 'none' }}"
+
+    - name: Authenticate to GHCR
+      ansible.builtin.command:
+        argv:
+          - docker
+          - login
+          - "{{ ghcr_registry }}"
+          - --username
+          - "{{ ghcr_username }}"
+          - --password-stdin
+      args:
+        stdin: "{{ ghcr_token }}"
+      changed_when: true
+      no_log: true
+
+    - name: Replace running container
+      block:
+        - name: Pull the exact scanned image
+          ansible.builtin.command:
+            argv:
+              - docker
+              - pull
+              - "{{ image_ref }}"
+          changed_when: true
+
+        - name: Stop the old container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - rm
+              - --force
+              - "{{ container_name }}"
+          register: old_container
+          changed_when: old_container.rc == 0
+          failed_when: false
+
+        - name: Start the new container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --detach
+              - --name
+              - "{{ container_name }}"
+              - --restart
+              - unless-stopped
+              - --publish
+              - "{{ host_port }}:5000"
+              - --env
+              - "APP_VERSION={{ image_tag }}"
+              - "{{ image_ref }}"
+          changed_when: true
+
+        - name: Wait for application health
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ host_port }}/health"
+            method: GET
+            status_code: 200
+            return_content: true
+            timeout: 5
+          register: health
+          retries: 12
+          delay: 3
+          until:
+            - health is succeeded
+            - health.json.status == 'ok'
+            - health.json.version == image_tag
+
+        - name: Record staging current tag
+          when: inventory_hostname in groups['staging']
+          ansible.builtin.copy:
+            dest: "{{ state_directory }}/last_deployed_tag"
+            content: "{{ image_tag }}\n"
+            mode: "0640"
+
+        - name: Record production previous tag
+          when: inventory_hostname in groups['production']
+          ansible.builtin.copy:
+            dest: "{{ production_previous_tag_file }}"
+            content: "{{ previous_tag }}\n"
+            mode: "0640"
+
+        - name: Record production current tag
+          when: inventory_hostname in groups['production']
+          ansible.builtin.copy:
+            dest: "{{ production_current_tag_file }}"
+            content: "{{ image_tag }}\n"
+            mode: "0640"
+
+      rescue:
+        - name: Restore the previous production container
+          when:
+            - inventory_hostname in groups['production']
+            - previous_tag != 'none'
+            - previous_tag is match('^[0-9a-f]{40}$')
+            - previous_tag != image_tag
+          block:
+            - name: Remove the failed production container
+              ansible.builtin.command:
+                argv: [docker, rm, --force, "{{ container_name }}"]
+              failed_when: false
+
+            - name: Run the previous production image
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - run
+                  - --detach
+                  - --name
+                  - "{{ container_name }}"
+                  - --restart
+                  - unless-stopped
+                  - --publish
+                  - "{{ host_port }}:5000"
+                  - --env
+                  - "APP_VERSION={{ previous_tag }}"
+                  - "{{ ghcr_registry }}/{{ ghcr_repository }}:{{ previous_tag }}"
+              changed_when: true
+
+            - name: Verify restored production health
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:{{ host_port }}/health"
+                status_code: 200
+                return_content: true
+                timeout: 5
+              register: restored_health
+              retries: 12
+              delay: 3
+              until:
+                - restored_health is succeeded
+                - restored_health.json.status == 'ok'
+                - restored_health.json.version == previous_tag
+
+        - name: Fail the deployment with the health or runtime error
+          ansible.builtin.fail:
+            msg: "Deployment failed and, when available, the previous production container was restored."
+
+  post_tasks:
+    - name: Remove GHCR credentials from the Docker client
+      ansible.builtin.command:
+        argv:
+          - docker
+          - logout
+          - "{{ ghcr_registry }}"
+      changed_when: true
+      no_log: true

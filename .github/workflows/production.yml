@@ -1,0 +1,233 @@
+name: ChatOps production deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the approved image or roll back to the saved previous image
+        required: true
+        type: choice
+        options:
+          - deploy
+          - rollback
+      image_tag:
+        description: Commit SHA image tag (empty for rollback)
+        required: false
+        type: string
+      commit_sha:
+        description: Commit SHA related to this approval or alert
+        required: true
+        type: string
+      slack_user_id:
+        description: Slack user ID that approved or requested the action
+        required: true
+        type: string
+      slack_user_name:
+        description: Slack display name for the audit trail
+        required: true
+        type: string
+      issued_at:
+        description: UTC ISO-8601 dispatch timestamp signed by the bridge
+        required: true
+        type: string
+      signature:
+        description: HMAC-SHA256 signature created by the bridge
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Verify ChatOps request and deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      OPERATION: ${{ inputs.operation }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      COMMIT_SHA: ${{ inputs.commit_sha }}
+      SLACK_USER_ID: ${{ inputs.slack_user_id }}
+      SLACK_USER_NAME: ${{ inputs.slack_user_name }}
+      ISSUED_AT: ${{ inputs.issued_at }}
+      DISPATCH_SIGNATURE: ${{ inputs.signature }}
+    steps:
+      - name: Check out trusted deployment configuration
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Verify signed bridge dispatch
+        env:
+          CHATOPS_DISPATCH_HMAC_SECRET: ${{ secrets.CHATOPS_DISPATCH_HMAC_SECRET }}
+        run: |
+          python - <<'PY'
+          import datetime
+          import hashlib
+          import hmac
+          import json
+          import os
+          import re
+
+          secret = os.environ["CHATOPS_DISPATCH_HMAC_SECRET"]
+          if not secret:
+              raise RuntimeError("CHATOPS_DISPATCH_HMAC_SECRET is not configured.")
+
+          payload = {
+              "operation": os.environ["OPERATION"],
+              "image_tag": os.environ.get("IMAGE_TAG", ""),
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "slack_user_id": os.environ["SLACK_USER_ID"],
+              "slack_user_name": os.environ["SLACK_USER_NAME"],
+              "issued_at": os.environ["ISSUED_AT"],
+          }
+          canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+          expected = hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(expected, os.environ["DISPATCH_SIGNATURE"]):
+              raise RuntimeError("Invalid production dispatch signature.")
+
+          if payload["operation"] not in {"deploy", "rollback"}:
+              raise RuntimeError("Unsupported production operation.")
+          if not re.fullmatch(r"[0-9a-f]{40}", payload["commit_sha"]):
+              raise RuntimeError("commit_sha must be a full lowercase Git SHA.")
+          if not payload["slack_user_id"] or not payload["slack_user_name"]:
+              raise RuntimeError("The signed dispatch must identify its Slack user.")
+
+          try:
+              issued_at = datetime.datetime.fromisoformat(
+                  payload["issued_at"].replace("Z", "+00:00")
+              )
+          except ValueError as error:
+              raise RuntimeError("issued_at must be a UTC ISO-8601 timestamp.") from error
+          if issued_at.tzinfo is None or issued_at.utcoffset() != datetime.timedelta(0):
+              raise RuntimeError("issued_at must include a UTC timezone.")
+          age_seconds = (
+              datetime.datetime.now(datetime.timezone.utc) - issued_at
+          ).total_seconds()
+          if age_seconds > 300 or age_seconds < -30:
+              raise RuntimeError("Production dispatch signature is expired or from the future.")
+
+          if payload["operation"] == "deploy":
+              if not re.fullmatch(r"[0-9a-f]{40}", payload["image_tag"]):
+                  raise RuntimeError("Deploy image_tag must be a full lowercase Git SHA.")
+              if payload["image_tag"] != payload["commit_sha"]:
+                  raise RuntimeError("Deploy image_tag must match commit_sha.")
+          elif payload["image_tag"]:
+              raise RuntimeError("Rollback must leave image_tag empty; Ansible selects the saved tag.")
+          print(f"Verified signed {payload['operation']} request from Slack user {payload['slack_user_id']}.")
+          PY
+      - name: Verify dispatch uses the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "Production deployment workflow must run from the default branch." >&2
+            exit 1
+          fi
+      - name: Set up Python for Ansible
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ansible
+        run: python -m pip install --disable-pip-version-check 'ansible-core>=2.16,<3'
+      - name: Configure SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          python - <<'PY'
+          import os
+
+          required = ("DEPLOY_HOST", "DEPLOY_USER", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS")
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise RuntimeError("Missing deployment configuration: " + ", ".join(missing))
+          PY
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+      - name: Deploy or roll back production
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          variables = {
+              "ansible_host": os.environ["DEPLOY_HOST"],
+              "ansible_user": os.environ["DEPLOY_USER"],
+              "ghcr_registry": "ghcr.io",
+              "ghcr_repository": os.environ["GITHUB_REPOSITORY"].lower(),
+              "ghcr_username": os.environ["GHCR_USERNAME"],
+              "ghcr_token": os.environ["GHCR_TOKEN"],
+          }
+          if os.environ["OPERATION"] == "deploy":
+              variables["image_tag"] = os.environ["IMAGE_TAG"]
+              variables["image_ref"] = (
+                  f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}:"
+                  f"{os.environ['IMAGE_TAG']}"
+              )
+          Path(os.environ["RUNNER_TEMP"], "ansible-vars.json").write_text(
+              json.dumps(variables), encoding="utf-8"
+          )
+          PY
+          if [ "$OPERATION" = "deploy" ]; then
+            ansible-playbook \
+              -i ansible/inventory.ini \
+              ansible/deploy.yml \
+              --limit production \
+              --private-key "$HOME/.ssh/id_ed25519" \
+              --extra-vars "@$RUNNER_TEMP/ansible-vars.json"
+          else
+            ansible-playbook \
+              -i ansible/inventory.ini \
+              ansible/rollback.yml \
+              --limit production \
+              --private-key "$HOME/.ssh/id_ed25519" \
+              --extra-vars "@$RUNNER_TEMP/ansible-vars.json"
+          fi
+      - name: Verify production health
+        env:
+          PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+        run: |
+          if [ -z "$PRODUCTION_HEALTH_URL" ]; then
+            echo "PRODUCTION_HEALTH_URL must be configured as a repository variable." >&2
+            exit 1
+          fi
+          curl --fail --show-error --silent \
+            --retry 10 --retry-connrefused --retry-delay 3 --max-time 5 \
+            "$PRODUCTION_HEALTH_URL" > "$RUNNER_TEMP/production-health.json"
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          health = json.loads(
+              Path(os.environ["RUNNER_TEMP"], "production-health.json").read_text(encoding="utf-8")
+          )
+          version = health.get("version")
+          if health.get("status") != "ok" or not isinstance(version, str):
+              raise RuntimeError(f"Production health check failed: {health!r}")
+          if not re.fullmatch(r"[0-9a-f]{40}", version):
+              raise RuntimeError(f"Production returned an invalid image version: {version!r}")
+          if os.environ["OPERATION"] == "deploy" and version != os.environ["IMAGE_TAG"]:
+              raise RuntimeError(
+                  f"Production runs {version}; expected {os.environ['IMAGE_TAG']}."
+              )
+          print(f"Production smoke test passed; running image {version}.")
+          PY

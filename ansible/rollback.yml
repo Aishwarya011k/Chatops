@@ -1,0 +1,146 @@
+---
+- name: Roll back the production ChatOps container
+  hosts: production
+  become: true
+  gather_facts: false
+
+  vars:
+    ghcr_registry: ghcr.io
+    container_name: chatops-production
+    host_port: 5000
+    state_dir: /var/lib/chatops/production
+    previous_tag_file: "{{ state_dir }}/previous_deployed_tag"
+    current_tag_file: "{{ state_dir }}/last_deployed_tag"
+
+  pre_tasks:
+    - name: Validate rollback credentials
+      ansible.builtin.assert:
+        that:
+          - ghcr_username is string
+          - ghcr_username | length > 0
+          - ghcr_token is string
+          - ghcr_token | length > 0
+          - ghcr_repository is match('^[^/]+/[^/]+$')
+        fail_msg: "Rollback requires GHCR credentials and a repository name."
+
+    - name: Check for a previous deployed tag
+      ansible.builtin.stat:
+        path: "{{ previous_tag_file }}"
+      register: previous_tag_stat
+
+    - name: Require recorded rollback state
+      ansible.builtin.assert:
+        that:
+          - previous_tag_stat.stat.exists
+        fail_msg: "No previous production image tag is recorded."
+
+    - name: Read the previous deployed tag
+      ansible.builtin.slurp:
+        src: "{{ previous_tag_file }}"
+      register: previous_tag_slurp
+
+    - name: Validate the rollback target
+      ansible.builtin.set_fact:
+        rollback_tag: "{{ previous_tag_slurp.content | b64decode | trim }}"
+
+    - name: Reject missing or invalid rollback targets
+      ansible.builtin.assert:
+        that:
+          - rollback_tag is match('^[0-9a-f]{40}$')
+        fail_msg: "No valid previous production image tag is recorded."
+
+    - name: Read the current deployed tag
+      ansible.builtin.slurp:
+        src: "{{ current_tag_file }}"
+      register: current_tag_slurp
+
+    - name: Set the current deployed tag
+      ansible.builtin.set_fact:
+        current_tag: "{{ current_tag_slurp.content | b64decode | trim }}"
+
+  tasks:
+    - name: Authenticate to GHCR
+      ansible.builtin.command:
+        argv:
+          - docker
+          - login
+          - "{{ ghcr_registry }}"
+          - --username
+          - "{{ ghcr_username }}"
+          - --password-stdin
+      args:
+        stdin: "{{ ghcr_token }}"
+      changed_when: true
+      no_log: true
+
+    - name: Pull the previous production image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - pull
+          - "{{ ghcr_registry }}/{{ ghcr_repository }}:{{ rollback_tag }}"
+      changed_when: true
+
+    - name: Remove the current production container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - rm
+          - --force
+          - "{{ container_name }}"
+      register: removed_container
+      changed_when: removed_container.rc == 0
+      failed_when: false
+
+    - name: Start the previous production image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --detach
+          - --name
+          - "{{ container_name }}"
+          - --restart
+          - unless-stopped
+          - --publish
+          - "{{ host_port }}:5000"
+          - --env
+          - "APP_VERSION={{ rollback_tag }}"
+          - "{{ ghcr_registry }}/{{ ghcr_repository }}:{{ rollback_tag }}"
+      changed_when: true
+
+    - name: Wait for rollback health
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ host_port }}/health"
+        status_code: 200
+        return_content: true
+        timeout: 5
+      register: rollback_health
+      retries: 12
+      delay: 3
+      until:
+        - rollback_health is succeeded
+        - rollback_health.json.status == 'ok'
+        - rollback_health.json.version == rollback_tag
+
+    - name: Record the rolled-back production tag
+      ansible.builtin.copy:
+        dest: "{{ current_tag_file }}"
+        content: "{{ rollback_tag }}\n"
+        mode: "0640"
+
+    - name: Record the replacement previous tag
+      ansible.builtin.copy:
+        dest: "{{ previous_tag_file }}"
+        content: "{{ current_tag }}\n"
+        mode: "0640"
+
+  post_tasks:
+    - name: Remove GHCR credentials from the Docker client
+      ansible.builtin.command:
+        argv:
+          - docker
+          - logout
+          - "{{ ghcr_registry }}"
+      changed_when: true
+      no_log: true

@@ -1,0 +1,567 @@
+name: ChatOps CI/CD
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  secret_scan:
+    name: Gitleaks secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan repository history for secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  test:
+    name: Unit tests and coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.test_summary.outputs.passed }}
+      total: ${{ steps.test_summary.outputs.total }}
+      coverage: ${{ steps.test_summary.outputs.coverage }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run tests with coverage gate
+        run: |
+          mkdir -p reports
+          python -m pytest \
+            --junitxml=reports/junit.xml \
+            --cov-report=json:reports/coverage.json
+      - name: Summarize test results
+        id: test_summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse("reports/junit.xml").getroot().findall(".//testcase")
+          total = len(cases)
+          passed = sum(
+              not any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
+              for case in cases
+          )
+          with open("reports/coverage.json", encoding="utf-8") as coverage_file:
+              coverage = json.load(coverage_file)
+          percentage = coverage["totals"]["percent_covered"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"passed={passed}\n")
+              output.write(f"total={total}\n")
+              output.write(f"coverage={percentage:.1f}\n")
+          PY
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.run_id }}
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  security_scan:
+    name: Build and scan image and dependencies
+    needs:
+      - secret_scan
+      - test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image_ref: ${{ steps.image_meta.outputs.image_ref }}
+      image_tag: ${{ steps.image_meta.outputs.image_tag }}
+      image_critical: ${{ steps.trivy_summary.outputs.image_critical }}
+      image_high: ${{ steps.trivy_summary.outputs.image_high }}
+      fs_critical: ${{ steps.trivy_summary.outputs.fs_critical }}
+      fs_high: ${{ steps.trivy_summary.outputs.fs_high }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set image name and tag
+        id: image_meta
+        shell: bash
+        run: |
+          image_ref="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+          echo "image_ref=$image_ref" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        env:
+          IMAGE_REF: ${{ steps.image_meta.outputs.image_ref }}
+        run: docker build --pull --tag "$IMAGE_REF" .
+      - name: Scan dependency manifests with Trivy
+        uses: aquasecurity/trivy-action@0.32.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          format: json
+          output: trivy-fs.json
+          exit-code: "0"
+      - name: Scan built image with Trivy
+        uses: aquasecurity/trivy-action@0.32.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image_meta.outputs.image_ref }}
+          scanners: vuln
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          format: json
+          output: trivy-image.json
+          exit-code: "0"
+      - name: Count Trivy findings
+        id: trivy_summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def counts(path):
+              with open(path, encoding="utf-8") as report_file:
+                  report = json.load(report_file)
+              findings = [
+                  vulnerability
+                  for result in report.get("Results", [])
+                  for vulnerability in (result.get("Vulnerabilities") or [])
+              ]
+              return {
+                  "critical": sum(item.get("Severity") == "CRITICAL" for item in findings),
+                  "high": sum(item.get("Severity") == "HIGH" for item in findings),
+              }
+
+          fs = counts("trivy-fs.json")
+          image = counts("trivy-image.json")
+          values = {
+              "fs_critical": fs["critical"],
+              "fs_high": fs["high"],
+              "image_critical": image["critical"],
+              "image_high": image["high"],
+          }
+          blocked = any(values.values())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          Path("trivy-summary.json").write_text(
+              json.dumps(
+                  {
+                      **values,
+                      "blocked": blocked,
+                      "commit_sha": os.environ["GITHUB_SHA"],
+                  }
+              ),
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("### Trivy findings (CRITICAL/HIGH)\n\n")
+              summary.write(f"- Dependency manifests: {fs['critical']} / {fs['high']}\n")
+              summary.write(f"- Built image: {image['critical']} / {image['high']}\n")
+          PY
+      - name: Enforce Trivy gate
+        env:
+          FS_CRITICAL: ${{ steps.trivy_summary.outputs.fs_critical }}
+          FS_HIGH: ${{ steps.trivy_summary.outputs.fs_high }}
+          IMAGE_CRITICAL: ${{ steps.trivy_summary.outputs.image_critical }}
+          IMAGE_HIGH: ${{ steps.trivy_summary.outputs.image_high }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+
+          findings = {
+              "dependency manifest CRITICAL": int(os.environ["FS_CRITICAL"]),
+              "dependency manifest HIGH": int(os.environ["FS_HIGH"]),
+              "image CRITICAL": int(os.environ["IMAGE_CRITICAL"]),
+              "image HIGH": int(os.environ["IMAGE_HIGH"]),
+          }
+          failures = [f"{name}: {count}" for name, count in findings.items() if count]
+          if failures:
+              print("Trivy gate failed: " + ", ".join(failures))
+              sys.exit(1)
+          print("Trivy gate passed: no HIGH or CRITICAL findings.")
+          PY
+      - name: Upload Trivy report for trusted notifier
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.run_id }}
+          path: |
+            trivy-summary.json
+            trivy-fs.json
+            trivy-image.json
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: Save exact scanned image
+        if: success()
+        env:
+          IMAGE_REF: ${{ steps.image_meta.outputs.image_ref }}
+        run: docker save "$IMAGE_REF" | gzip > "$RUNNER_TEMP/application-image.tar.gz"
+      - name: Upload exact scanned image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-image-${{ github.run_id }}
+          path: ${{ runner.temp }}/application-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish_image:
+    name: Publish scanned image to GHCR
+    needs:
+      - secret_scan
+      - test
+      - security_scan
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ needs.security_scan.outputs.image_ref }}
+      image_tag: ${{ needs.security_scan.outputs.image_tag }}
+    env:
+      IMAGE_REF: ${{ needs.security_scan.outputs.image_ref }}
+      IMAGE_TAG: ${{ needs.security_scan.outputs.image_tag }}
+    steps:
+      - name: Download exact scanned image
+        uses: actions/download-artifact@v4
+        with:
+          name: application-image-${{ github.run_id }}
+          path: ${{ runner.temp }}/application-image
+      - name: Load image artifact
+        run: gzip -dc "$RUNNER_TEMP/application-image/application-image.tar.gz" | docker load
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish image to GHCR
+        run: docker push "$IMAGE_REF"
+
+  deploy_staging:
+    name: Deploy GHCR image to staging
+    needs:
+      - secret_scan
+      - test
+      - security_scan
+      - publish_image
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    env:
+      IMAGE_REF: ${{ needs.publish_image.outputs.image_ref }}
+      IMAGE_TAG: ${{ needs.publish_image.outputs.image_tag }}
+    steps:
+      - name: Check out deployment configuration
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python for Ansible
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ansible
+        run: python -m pip install --disable-pip-version-check 'ansible-core>=2.16,<3'
+      - name: Configure SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          python - <<'PY'
+          import os
+
+          required = ("DEPLOY_HOST", "DEPLOY_USER", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS")
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise RuntimeError("Missing deployment configuration: " + ", ".join(missing))
+          PY
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+      - name: Deploy image to staging
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          variables = {
+              "ansible_host": os.environ["DEPLOY_HOST"],
+              "ansible_user": os.environ["DEPLOY_USER"],
+              "image_tag": os.environ["IMAGE_TAG"],
+              "image_ref": os.environ["IMAGE_REF"],
+              "ghcr_registry": "ghcr.io",
+              "ghcr_repository": os.environ["GITHUB_REPOSITORY"].lower(),
+              "ghcr_username": os.environ["GHCR_USERNAME"],
+              "ghcr_token": os.environ["GHCR_TOKEN"],
+          }
+          Path(os.environ["RUNNER_TEMP"], "ansible-vars.json").write_text(
+              json.dumps(variables), encoding="utf-8"
+          )
+          PY
+          ansible-playbook \
+            -i ansible/inventory.ini \
+            ansible/deploy.yml \
+            --limit staging \
+            --private-key "$HOME/.ssh/id_ed25519" \
+            --extra-vars "@$RUNNER_TEMP/ansible-vars.json"
+      - name: Verify staging health
+        env:
+          STAGING_HEALTH_URL: ${{ vars.STAGING_HEALTH_URL }}
+        run: |
+          if [ -z "$STAGING_HEALTH_URL" ]; then
+            echo "STAGING_HEALTH_URL must be configured as a repository variable." >&2
+            exit 1
+          fi
+          curl --fail --show-error --silent \
+            --retry 10 --retry-connrefused --retry-delay 3 --max-time 5 \
+            "$STAGING_HEALTH_URL" > "$RUNNER_TEMP/staging-health.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          health = json.loads(
+              Path(os.environ["RUNNER_TEMP"], "staging-health.json").read_text(encoding="utf-8")
+          )
+          if health.get("status") != "ok" or health.get("version") != os.environ["IMAGE_TAG"]:
+              raise RuntimeError(f"Staging health/version check failed: {health!r}")
+          print(f"Staging smoke test passed for {health['version']}.")
+          PY
+      - name: Read current production version from server state
+        id: previous_version
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          version="$(
+            ssh -i "$HOME/.ssh/id_ed25519" \
+              -o BatchMode=yes \
+              "$DEPLOY_USER@$DEPLOY_HOST" \
+              'if [ -f /var/lib/chatops/production/last_deployed_tag ]; then cat /var/lib/chatops/production/last_deployed_tag; else printf "none"; fi'
+          )"
+          if [ -z "$version" ]; then
+            echo "Production tag state file exists but is empty." >&2
+            exit 1
+          fi
+          if [ "$version" != "none" ] && [[ ! "$version" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Production tag state file contains an invalid tag." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Find associated pull request
+        id: pull_request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr_url="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].html_url // ""')"
+          echo "url=$pr_url" >> "$GITHUB_OUTPUT"
+          author_login="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.author.login // ""')"
+          echo "author_login=$author_login" >> "$GITHUB_OUTPUT"
+      - name: Collect commit metadata
+        id: commit
+        env:
+          TRIGGER_ACTOR: ${{ github.actor }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import uuid
+
+          def git_value(format_string):
+              return subprocess.check_output(
+                  ["git", "show", "-s", f"--format={format_string}", "HEAD"],
+                  text=True,
+              ).strip()
+
+          values = {
+              "message": git_value("%s"),
+              "author_name": git_value("%an"),
+              "author_email": git_value("%ae"),
+              "trigger_actor": os.environ["TRIGGER_ACTOR"],
+              "trigger_event": os.environ["TRIGGER_EVENT"],
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for name, value in values.items():
+                  delimiter = "VALUE_" + uuid.uuid4().hex
+                  output.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
+          PY
+      - name: Request production approval in Slack
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          COMMIT_MESSAGE: ${{ steps.commit.outputs.message }}
+          COMMIT_AUTHOR_NAME: ${{ steps.commit.outputs.author_name }}
+          COMMIT_AUTHOR_EMAIL: ${{ steps.commit.outputs.author_email }}
+          COMMIT_AUTHOR_LOGIN: ${{ steps.pull_request.outputs.author_login }}
+          TRIGGER_ACTOR: ${{ steps.commit.outputs.trigger_actor }}
+          TRIGGER_EVENT: ${{ steps.commit.outputs.trigger_event }}
+          PR_URL: ${{ steps.pull_request.outputs.url }}
+          PREVIOUS_VERSION: ${{ steps.previous_version.outputs.version }}
+          IMAGE_REF: ${{ env.IMAGE_REF }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          TEST_PASSED: ${{ needs.test.outputs.passed }}
+          TEST_TOTAL: ${{ needs.test.outputs.total }}
+          TEST_COVERAGE: ${{ needs.test.outputs.coverage }}
+          IMAGE_CRITICAL: ${{ needs.security_scan.outputs.image_critical }}
+          IMAGE_HIGH: ${{ needs.security_scan.outputs.image_high }}
+          FS_CRITICAL: ${{ needs.security_scan.outputs.fs_critical }}
+          FS_HIGH: ${{ needs.security_scan.outputs.fs_high }}
+        run: |
+          python - <<'PY'
+          import datetime
+          import json
+          import os
+          import urllib.request
+
+          def slack_escape(value):
+              return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+          def display(value, limit):
+              escaped = slack_escape(value)
+              return escaped if len(escaped) <= limit else escaped[: limit - 3] + "..."
+
+          token = os.environ["SLACK_BOT_TOKEN"]
+          channel = os.environ["SLACK_CHANNEL_ID"]
+          if not token or not channel:
+              raise RuntimeError("SLACK_BOT_TOKEN and SLACK_CHANNEL_ID must be configured.")
+
+          expires_at = (
+              datetime.datetime.now(datetime.timezone.utc)
+              + datetime.timedelta(minutes=30)
+          ).isoformat()
+          action_context = {
+              "operation": "deploy",
+              "image_tag": os.environ["IMAGE_TAG"],
+              "commit_sha": os.environ["GITHUB_SHA"],
+              "commit_author_name": os.environ["COMMIT_AUTHOR_NAME"][:200],
+              "commit_author_email": os.environ["COMMIT_AUTHOR_EMAIL"][:200],
+              "commit_author_login": os.environ["COMMIT_AUTHOR_LOGIN"][:100],
+              "github_actor": os.environ["TRIGGER_ACTOR"],
+              "trigger_event": os.environ["TRIGGER_EVENT"],
+              "previous_production_version": os.environ["PREVIOUS_VERSION"],
+              "approval_expires_at": expires_at,
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "workflow_run_url": (
+                  f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+                  f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+              ),
+          }
+          button_value = json.dumps(action_context, separators=(",", ":"))
+          if len(button_value) > 2000:
+              raise RuntimeError("Approval button payload exceeds Slack's 2,000-character limit.")
+
+          message = (
+              "*Production deployment approval required*\n"
+              f"*Commit:* `{os.environ['GITHUB_SHA'][:12]}` — "
+              f"{display(os.environ['COMMIT_MESSAGE'], 500)}\n"
+              f"*Author:* {display(os.environ['COMMIT_AUTHOR_NAME'], 200)} "
+              f"({display(os.environ['COMMIT_AUTHOR_EMAIL'], 200)}) "
+              f"[{display(os.environ['COMMIT_AUTHOR_LOGIN'], 100) or 'unlinked GitHub account'}]\n"
+              f"*Pushed/triggered by:* {display(os.environ['TRIGGER_ACTOR'], 100)}\n"
+              f"*Pull request:* {display(os.environ['PR_URL'] or 'No associated pull request', 500)}\n"
+              f"*Tests:* {os.environ['TEST_PASSED']}/{os.environ['TEST_TOTAL']} passed; "
+              f"coverage {os.environ['TEST_COVERAGE']}%\n"
+              "*Secrets scan:* PASS\n"
+              f"*Trivy image:* CRITICAL {os.environ['IMAGE_CRITICAL']}, "
+              f"HIGH {os.environ['IMAGE_HIGH']}\n"
+              f"*Trivy dependencies:* CRITICAL {os.environ['FS_CRITICAL']}, "
+              f"HIGH {os.environ['FS_HIGH']}\n"
+              "*Staging smoke test:* PASS\n"
+              f"*Deploying:* `{display(os.environ['IMAGE_REF'], 200)}`\n"
+              f"*Production version being replaced:* `{display(os.environ['PREVIOUS_VERSION'], 64)}`"
+          )
+          blocks = [
+              {
+                  "type": "section",
+                  "text": {"type": "mrkdwn", "text": message},
+              },
+              {
+                  "type": "actions",
+                  "block_id": "production_approval",
+                  "elements": [
+                      {
+                          "type": "button",
+                          "action_id": "approve_production",
+                          "style": "primary",
+                          "text": {"type": "plain_text", "text": "Approve"},
+                          "value": button_value,
+                      },
+                      {
+                          "type": "button",
+                          "action_id": "reject_production",
+                          "style": "danger",
+                          "text": {"type": "plain_text", "text": "Reject"},
+                          "value": button_value,
+                      },
+                  ],
+              },
+          ]
+          body = json.dumps(
+              {
+                  "channel": channel,
+                  "text": "Production deployment approval required.",
+                  "blocks": blocks,
+              }
+          ).encode()
+          request = urllib.request.Request(
+              "https://slack.com/api/chat.postMessage",
+              data=body,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json; charset=utf-8",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=15) as response:
+              result = json.load(response)
+          if not result.get("ok"):
+              raise RuntimeError(f"Slack rejected the approval request: {result.get('error')}")
+          print("Production approval request posted to Slack.")
+          PY
