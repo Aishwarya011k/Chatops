@@ -122,8 +122,8 @@ the deployment playbooks, monitoring, and operator setup documentation.
 
 The workflows expect these GitHub Actions secrets: `SLACK_BOT_TOKEN`,
 `SLACK_CHANNEL_ID`, `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
-`DEPLOY_KNOWN_HOSTS`, and `CHATOPS_DISPATCH_HMAC_SECRET`. Configure
-`STAGING_HEALTH_URL` and `PRODUCTION_HEALTH_URL` as repository variables. The
+`DEPLOY_KNOWN_HOSTS`, and `CHATOPS_DISPATCH_HMAC_SECRET`. Health checks run
+over SSH on the VM so the application ports do not need public exposure. The
 bridge uses the same HMAC secret as the production workflow.
 
 ## GitHub Secrets and Variables
@@ -137,8 +137,7 @@ bridge uses the same HMAC secret as the production workflow.
 | `DEPLOY_SSH_KEY` | Private Ed25519 deployment key |
 | `DEPLOY_KNOWN_HOSTS` | Exact SSH server host keys |
 | `CHATOPS_DISPATCH_HMAC_SECRET` | Shared production workflow dispatch signature |
-| `STAGING_HEALTH_URL` | Staging `/health` URL reachable by GitHub Actions |
-| `PRODUCTION_HEALTH_URL` | Production `/health` URL reachable by GitHub Actions |
+| (No repository variables required) | Health checks are made over SSH |
 
 ## Run the app and tests
 

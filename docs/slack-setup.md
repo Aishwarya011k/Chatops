@@ -103,11 +103,4 @@ Configure repository secrets:
 | `DEPLOY_KNOWN_HOSTS` | Exact SSH host key |
 | `CHATOPS_DISPATCH_HMAC_SECRET` | Production workflow dispatch signature |
 
-Configure repository variables:
-
-| GitHub Variable | Purpose |
-| --- | --- |
-| `STAGING_HEALTH_URL` | Public or VPN staging `/health` URL |
-| `PRODUCTION_HEALTH_URL` | Public or VPN production `/health` URL |
-
 No Slack, GitHub, SSH, or webhook secret belongs in source control.

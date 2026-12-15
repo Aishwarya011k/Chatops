@@ -175,19 +175,11 @@ Restrict the deployment account:
 - It should not be allowed to modify unrelated system services.
 - Restrict SSH by key and security group.
 
-## 6. Register the application health URLs
+## 6. Health checks
 
-Set repository variables:
-
-```text
-STAGING_HEALTH_URL=http://127.0.0.1:5001/health
-PRODUCTION_HEALTH_URL=http://127.0.0.1:5000/health
-```
-
-GitHub-hosted runners cannot reach these loopback addresses. In production,
-set `STAGING_HEALTH_URL` and `PRODUCTION_HEALTH_URL` to HTTPS health endpoints
-reached through a restricted VPN or public load balancer. Do not expose
-`/health` publicly without access controls.
+The GitHub Actions workflows run staging and production `/health` checks over
+the configured SSH connection. Keep application ports 5000 and 5001 closed in
+the EC2 security group; no public health URL variables are required.
 
 ## 7. Start monitoring
 

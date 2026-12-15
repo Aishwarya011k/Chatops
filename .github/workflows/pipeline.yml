@@ -351,15 +351,15 @@ jobs:
             --extra-vars "@$RUNNER_TEMP/ansible-vars.json"
       - name: Verify staging health
         env:
-          STAGING_HEALTH_URL: ${{ vars.STAGING_HEALTH_URL }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
         run: |
-          if [ -z "$STAGING_HEALTH_URL" ]; then
-            echo "STAGING_HEALTH_URL must be configured as a repository variable." >&2
-            exit 1
-          fi
-          curl --fail --show-error --silent \
-            --retry 10 --retry-connrefused --retry-delay 3 --max-time 5 \
-            "$STAGING_HEALTH_URL" > "$RUNNER_TEMP/staging-health.json"
+          ssh -i "$HOME/.ssh/id_ed25519" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            'curl --fail --show-error --silent --retry 5 --retry-connrefused --retry-delay 2 --max-time 5 http://127.0.0.1:5001/health' \
+            > "$RUNNER_TEMP/staging-health.json"
           python - <<'PY'
           import json
           import os
