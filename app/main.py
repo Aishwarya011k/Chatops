@@ -80,3 +80,6 @@ def create_app(version: str | None = None) -> Flask:
         return Response(generate_latest(registry), mimetype=CONTENT_TYPE_LATEST)
 
     return app
+
+
+app = create_app()

@@ -18,4 +18,4 @@ ENV APP_VERSION=dev
 EXPOSE 5000
 USER 10001:10001
 
-CMD ["gunicorn", "--bind=0.0.0.0:5000", "--workers=2", "--access-logfile=-", "--error-logfile=-", "app.main:create_app()"]
+CMD ["gunicorn", "--bind=0.0.0.0:5000", "--workers=2", "--access-logfile=-", "--error-logfile=-", "app.main:app"]

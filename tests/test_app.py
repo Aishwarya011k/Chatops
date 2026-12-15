@@ -1,4 +1,11 @@
 from app import create_app
+from app.main import app as vercel_app
+
+
+def test_vercel_entrypoint_exports_flask_app():
+    response = vercel_app.test_client().get("/health")
+
+    assert response.status_code == 200
 
 
 def test_health_returns_status_and_configured_version(client):
