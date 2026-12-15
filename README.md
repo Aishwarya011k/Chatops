@@ -122,9 +122,15 @@ the deployment playbooks, monitoring, and operator setup documentation.
 
 The workflows expect these GitHub Actions secrets: `SLACK_BOT_TOKEN`,
 `SLACK_CHANNEL_ID`, `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
-`DEPLOY_KNOWN_HOSTS`, and `CHATOPS_DISPATCH_HMAC_SECRET`. Health checks run
-over SSH on the VM so the application ports do not need public exposure. The
-bridge uses the same HMAC secret as the production workflow.
+`DEPLOY_KNOWN_HOSTS`, and `CHATOPS_DISPATCH_HMAC_SECRET`. Deployment also uses
+the GitHub Actions variables `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, and
+`EC2_DEPLOY_SG_ID` to obtain short-lived AWS credentials through OIDC and
+temporarily allow only the current hosted runner's `/32` address on SSH. The
+rule is removed after deployment; do not open SSH to `0.0.0.0/0`. Health checks
+run over SSH on the VM so the application ports do not need public exposure.
+The bridge uses the same HMAC secret as the production workflow. See
+[`docs/vm-setup.md`](docs/vm-setup.md#configure-github-actions-cloud-access)
+for the AWS role setup.
 
 ## GitHub Secrets and Variables
 
@@ -137,7 +143,9 @@ bridge uses the same HMAC secret as the production workflow.
 | `DEPLOY_SSH_KEY` | Private Ed25519 deployment key |
 | `DEPLOY_KNOWN_HOSTS` | Exact SSH server host keys |
 | `CHATOPS_DISPATCH_HMAC_SECRET` | Shared production workflow dispatch signature |
-| (No repository variables required) | Health checks are made over SSH |
+| `AWS_DEPLOY_ROLE_ARN` | AWS IAM role assumed by GitHub Actions using OIDC |
+| `AWS_REGION` | AWS region containing the EC2 security group |
+| `EC2_DEPLOY_SG_ID` | Dedicated security group for temporary runner SSH access |
 
 ## Run the app and tests
 

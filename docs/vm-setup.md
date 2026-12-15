@@ -22,10 +22,20 @@ Set these security group rules:
 | Port | Source | Purpose |
 | --- | --- | --- |
 | 22/tcp | Administrator IP or VPN | SSH deployment access |
+| 22/tcp | Temporary GitHub runner `/32` | Added and removed by GitHub Actions through AWS OIDC |
 | 80/tcp | `0.0.0.0/0` | HTTP-to-HTTPS redirect |
 | 443/tcp | `0.0.0.0/0` | Slack HTTPS bridge |
 
 Do not open ports 5000, 5001, 8080, 9090, 9093, or 3000 publicly.
+Do not allow SSH from `0.0.0.0/0`. Create a separate deployment security group
+in the same VPC with no inbound rules, attach it to the EC2 instance, and use
+its ID as `EC2_DEPLOY_SG_ID`. Keep the existing administrator SSH rule in its
+current group. The workflows temporarily add only the current runner's IPv4
+`/32` on port 22 and remove the rule after deployment.
+
+In the EC2 console, create the new group in the instance's VPC, leave inbound
+rules empty, then select the instance and use **Actions → Security → Change
+security groups** to attach it without removing the current group.
 
 Assign a stable public IP or DNS name and create a DNS `A` record for the VM.
 
@@ -174,6 +184,76 @@ Restrict the deployment account:
 - The account may use `sudo` for Docker and `/var/lib/chatops`.
 - It should not be allowed to modify unrelated system services.
 - Restrict SSH by key and security group.
+
+### Configure GitHub Actions cloud access
+
+GitHub-hosted runners use short-lived AWS credentials via OIDC; no AWS access
+key is stored in GitHub and no runner needs to run on your computer.
+
+1. In AWS IAM, if it does not already exist, add an OpenID Connect provider
+   with URL `https://token.actions.githubusercontent.com` and audience
+   `sts.amazonaws.com`.
+2. Create an IAM role trusted only for this repository's default branch. This
+   repository uses GitHub's immutable OIDC subject format because it was
+   created after July 15, 2026. Use this trust policy, replacing the account
+   ID if needed:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {
+         "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+       },
+       "Action": "sts:AssumeRoleWithWebIdentity",
+       "Condition": {
+         "StringEquals": {
+           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+           "token.actions.githubusercontent.com:sub": "repo:Aishwarya011k@192900687/Chatops@1497306691:ref:refs/heads/main"
+         }
+       }
+     }]
+   }
+   ```
+
+3. Give the role permission to inspect security-group rules and manage ingress
+   only on the dedicated deployment security group. Replace `REGION`,
+   `ACCOUNT_ID`, and `DEPLOY_SECURITY_GROUP_ID`:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "ec2:DescribeSecurityGroupRules",
+         "Resource": "*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": [
+           "ec2:AuthorizeSecurityGroupIngress",
+           "ec2:RevokeSecurityGroupIngress"
+         ],
+         "Resource": "arn:aws:ec2:REGION:ACCOUNT_ID:security-group/DEPLOY_SECURITY_GROUP_ID"
+       }
+     ]
+   }
+   ```
+
+4. In GitHub repository **Settings → Secrets and variables → Actions →
+   Variables**, add:
+
+   | Variable | Value |
+   | --- | --- |
+   | `AWS_DEPLOY_ROLE_ARN` | ARN of the IAM role |
+   | `AWS_REGION` | Region containing the EC2 instance |
+   | `EC2_DEPLOY_SG_ID` | ID of the dedicated deployment security group |
+
+The staging and production deploy jobs serialize access to this rule. If a
+workflow is interrupted, check the dedicated security group and remove any
+stale `chatops-gha-*` inbound rule.
 
 ## 6. Health checks
 

@@ -46,8 +46,12 @@ jobs:
   deploy:
     name: Verify ChatOps request and deploy
     runs-on: ubuntu-latest
+    concurrency:
+      group: chatops-ec2-ssh-${{ vars.EC2_DEPLOY_SG_ID }}
+      cancel-in-progress: false
     permissions:
       contents: read
+      id-token: write
       packages: read
     env:
       OPERATION: ${{ inputs.operation }}
@@ -136,6 +140,12 @@ jobs:
           python-version: "3.12"
       - name: Install Ansible
         run: python -m pip install --disable-pip-version-check 'ansible-core>=2.16,<3'
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: chatops-${{ github.run_id }}
       - name: Configure SSH
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -155,6 +165,58 @@ jobs:
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+      - name: Temporarily allow this runner to SSH
+        env:
+          EC2_DEPLOY_SG_ID: ${{ vars.EC2_DEPLOY_SG_ID }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          set -Eeuo pipefail
+          if [[ ! "$EC2_DEPLOY_SG_ID" =~ ^sg-[0-9a-f]+$ ]]; then
+            echo "EC2_DEPLOY_SG_ID must be the dedicated EC2 security group ID." >&2
+            exit 1
+          fi
+          runner_ip="$(curl -4 --fail --silent --show-error https://checkip.amazonaws.com | tr -d '\r\n')"
+          runner_cidr="$(python -c 'import ipaddress,sys; print(ipaddress.IPv4Network(sys.argv[1] + "/32"))' "$runner_ip")"
+          rules="$(aws ec2 describe-security-group-rules \
+            --filters "Name=group-id,Values=$EC2_DEPLOY_SG_ID" \
+            --output json)"
+          rule_id="$(python -c '
+          import json,sys
+          rules = json.load(sys.stdin)["SecurityGroupRules"]
+          cidr = sys.argv[1]
+          match = next((rule["SecurityGroupRuleId"] for rule in rules
+              if not rule["IsEgress"] and rule["IpProtocol"] == "tcp"
+              and rule["FromPort"] == 22 and rule["ToPort"] == 22
+              and rule.get("CidrIpv4") == cidr), "")
+          print(match)
+          ' "$runner_cidr" <<< "$rules")"
+          created=false
+          if [[ -z "$rule_id" ]]; then
+            response="$(aws ec2 authorize-security-group-ingress \
+              --group-id "$EC2_DEPLOY_SG_ID" \
+              --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$runner_cidr,Description=chatops-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}]" \
+              --output json)"
+            rule_id="$(python -c 'import json,sys; print(json.load(sys.stdin)["SecurityGroupRules"][0]["SecurityGroupRuleId"])' <<< "$response")"
+            created=true
+          fi
+          if [[ ! "$rule_id" =~ ^sgr-[0-9a-f]+$ ]]; then
+            echo "AWS returned an invalid security group rule ID." >&2
+            exit 1
+          fi
+          printf 'RUNNER_SSH_RULE_ID=%s\n' "$rule_id" >> "$GITHUB_ENV"
+          printf 'RUNNER_SSH_RULE_CREATED=%s\n' "$created" >> "$GITHUB_ENV"
+          for attempt in {1..12}; do
+            if ssh -i "$HOME/.ssh/id_ed25519" \
+              -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+              -o StrictHostKeyChecking=yes \
+              "$DEPLOY_USER@$DEPLOY_HOST" true; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "SSH did not become reachable after adding the temporary runner rule." >&2
+          exit 1
       - name: Deploy or roll back production
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -231,3 +293,18 @@ jobs:
               )
           print(f"Production smoke test passed; running image {version}.")
           PY
+      - name: Remove temporary SSH rule
+        if: always()
+        env:
+          EC2_DEPLOY_SG_ID: ${{ vars.EC2_DEPLOY_SG_ID }}
+          RUNNER_SSH_RULE_ID: ${{ env.RUNNER_SSH_RULE_ID }}
+          RUNNER_SSH_RULE_CREATED: ${{ env.RUNNER_SSH_RULE_CREATED }}
+        run: |
+          if [[ "$RUNNER_SSH_RULE_CREATED" == "true" ]]; then
+            aws ec2 revoke-security-group-ingress \
+              --group-id "$EC2_DEPLOY_SG_ID" \
+              --security-group-rule-ids "$RUNNER_SSH_RULE_ID"
+            echo "Removed temporary GitHub runner SSH access."
+          else
+            echo "No temporary SSH rule was created by this run."
+          fi
