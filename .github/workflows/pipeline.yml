@@ -302,6 +302,47 @@ jobs:
           python-version: "3.12"
       - name: Install Ansible
         run: python -m pip install --disable-pip-version-check 'ansible-core>=2.16,<3'
+      - name: Diagnose GitHub OIDC claims
+        run: |
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          request_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          separator = "&" if "?" in request_url else "?"
+          request_url += separator + urllib.parse.urlencode({"audience": "sts.amazonaws.com"})
+          request = urllib.request.Request(
+              request_url,
+              headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"},
+          )
+          with urllib.request.urlopen(request, timeout=15) as response:
+              token = json.load(response)["value"]
+
+          parts = token.split(".")
+          if len(parts) != 3:
+              raise RuntimeError("GitHub returned an invalid OIDC token.")
+          payload = parts[1] + "=" * (-len(parts[1]) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+          safe_claims = {key: claims.get(key) for key in ("iss", "aud", "sub")}
+          print("GitHub OIDC claims:", json.dumps(safe_claims, sort_keys=True))
+
+          audience = claims.get("aud")
+          audiences = [audience] if isinstance(audience, str) else audience
+          if claims.get("iss") != "https://token.actions.githubusercontent.com":
+              raise RuntimeError("Unexpected GitHub OIDC issuer.")
+          if not isinstance(audiences, list) or "sts.amazonaws.com" not in audiences:
+              raise RuntimeError("GitHub OIDC token does not include the AWS audience.")
+          expected_subject = (
+              "repo:Aishwarya011k@192900687/Chatops@1497306691:ref:refs/heads/main"
+          )
+          if claims.get("sub") != expected_subject:
+              raise RuntimeError(
+                  f"OIDC subject does not match the AWS role trust policy: {claims.get('sub')!r}"
+              )
+          PY
       - name: Configure AWS credentials with OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
