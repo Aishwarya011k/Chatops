@@ -1,89 +1,59 @@
-# Three-minute demo
+# Three-minute Vercel ChatOps demo
 
-Practice once with a throwaway commit before presenting.
+Before the demo, open the GitHub PR, GitHub Actions, Vercel production URL, and
+the Slack release channel. Use two Slack accounts: a developer and an
+authorized approver. For the uptime test, use a non-critical demo deployment
+and make sure it has at least two production deployments so rollback is
+available.
 
 ## 0:00-0:30 - Explain the problem
 
-Show Slack and say:
+Say:
 
-> Production approval used to require switching tools and finding a ticket.
-> This project keeps pipeline runs, approvals, monitoring alerts, and rollback
-> in Slack while GitHub Actions enforces the security and deployment checks.
+> CI results, release approvals, production health, and recovery are easy to
+> miss when they live in separate tools. This project puts the approval and
+> uptime actions in Slack, while GitHub checks and Vercel enforce the work.
 
-## 0:30-1:00 - Trigger the pipeline
+## 0:30-1:00 - Show the PR approval
 
-In Slack, run:
+Show the PR checks and the Vercel preview. In Slack, point out the PR link,
+author, commit SHA, preview link, and Approve/Reject buttons. Explain that only
+an authorized person other than the PR author can decide.
 
-```text
-/run-pipeline
-```
+Click **Approve** with the approver account. Show the message change to
+`Approved by <name> ... merging...`, then show the PR merged and the
+`Deployed to production` message with the live URL and version.
 
-Or push a commit to the default branch. Open GitHub Actions and point out the
-Gitleaks, tests, Trivy, GHCR publish, and staging jobs.
+## 1:00-1:45 - Show uptime alerts
 
-## 1:00-1:30 - Show staging and the approval
+Open **GitHub → Actions → Vercel production uptime → Run workflow**. For a
+controlled demo only, temporarily set the repository variable `UPTIME_CHECK_URL`
+to a known HTTPS URL that returns 404, such as
+`https://<demo-domain>/__demo-intentional-404__`, then run the workflow twice.
+The first failed probe is held as a transient; the second posts a DOWN alert.
+Show the `Rollback production` button.
 
-Open:
+Restore `UPTIME_CHECK_URL` to the healthy `/health` endpoint and run the
+workflow once. Show the RECOVERED message and the original DOWN message with
+its buttons removed. Do not run this test against a production system where a
+temporary alert would be disruptive.
 
-```text
-https://chatops.example.com/health
-```
+## 1:45-2:30 - Demonstrate rollback
 
-Then show the Slack approval message. Point out:
+For a real rollback demonstration, use a non-critical Vercel project with an
+eligible previous production deployment. Have an approver click **Rollback
+production** and confirm the Slack dialog. Show `Rollback started by ...` and
+verify that Vercel points production to the selected previous deployment.
 
-- Commit message and author
-- PR link
-- Passed test count and coverage
-- Gitleaks pass
-- Trivy critical/high counts
-- Staging smoke-test status
-- New and replaced production versions
+Unauthorized users receive an ephemeral denial; they cannot change the alert.
 
-## 1:30-2:00 - Demonstrate the approval
+## 2:30-3:00 - Show the audit log
 
-Use an approver account that is not the pusher. Click **Approve**.
+In Slack, run `/audit` as an authorized approver. Show the ephemeral list of
+the latest ten events, including the rollback actor, target deployment, result,
+and timestamp. Explain that events are stored in Upstash under
+`chatops:approval:audit` and are also written to Vercel Function Logs.
 
-Explain that the bridge:
-
-- verifies the Slack signature and workspace
-- checks the allow-list
-- applies the four-eyes rule
-- expires old buttons after 30 minutes
-- records an audit entry
-- sends a five-minute HMAC-signed production dispatch
-
-Show Slack replace the buttons with:
-
-```text
-Approved by <name> at <time> UTC
-```
-
-## 2:00-2:30 - Show production and monitoring
-
-Check production:
-
-```bash
-curl --fail https://chatops.example.com/health
-```
-
-Open Grafana and show request rate, error rate, p95 latency, and availability.
-
-## 2:30-3:00 - Demonstrate rollback
-
-In Slack, run:
-
-```text
-/rollback
-```
-
-The developer is authorized by the allow-list. GitHub Actions verifies the
-signed rollback request and Ansible redeploys the saved previous SHA.
-
-Show `/health` return the previous version, then show the audit log:
-
-```bash
-sudo tail -n 20 /var/lib/chatops/bridge/audit.log
-```
-
-Finish by stating that a failed production deploy also attempts automatic
-restoration of the previous container by Ansible.
+Finish by noting that the monitor runs every five minutes and alerts after two
+consecutive failed checks. GitHub scheduled runs are best-effort and can be
+delayed.
