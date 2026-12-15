@@ -30,6 +30,7 @@ Under **Settings → Environments**, set the Production Branch to `main`.
 | `VERCEL_TOKEN` | Token permitted to inspect production deployments and request a project rollback |
 | `VERCEL_PROJECT_ID` | Vercel project ID |
 | `VERCEL_TEAM_ID` | Vercel team ID; omit for a personal account |
+| `UPTIME_CHECK_URL` | HTTPS production `/health` URL; used for the deployment confirmation |
 
 Use **Vercel Dashboard → Storage → Create Database → Upstash Redis** (or the
 equivalent Upstash Marketplace integration), select this project, and add its

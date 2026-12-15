@@ -1,24 +1,24 @@
 name: Notify Slack about Vercel deployments
 
 on:
-  deployment_status:
+  status:
 
 permissions:
   contents: read
   checks: read
-  deployments: read
+  issues: read
   pull-requests: read
   statuses: read
 
 jobs:
   notify-slack:
     name: Notify Slack
-    if: github.event.deployment_status.state == 'success'
+    if: github.event.context == 'Vercel' && github.event.state == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       checks: read
-      deployments: read
+      issues: read
       pull-requests: read
       statuses: read
     steps:
@@ -40,4 +40,5 @@ jobs:
           DEFAULT_BRANCH: main
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          UPTIME_CHECK_URL: ${{ vars.UPTIME_CHECK_URL }}
         run: python .github/scripts/vercel-deployment-notify.py
