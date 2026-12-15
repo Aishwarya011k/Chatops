@@ -1,5 +1,8 @@
 # AWS EC2 and HTTPS setup
 
+> This guide is retained for the legacy EC2 staging/monitoring stack. Slack PR
+> approvals now use Vercel; see [slack-setup.md](slack-setup.md).
+
 This setup runs staging and production containers on one AWS EC2 instance. The
 Docker bridge listens only on the loopback interface; Caddy terminates HTTPS
 and proxies Slack requests to it.

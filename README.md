@@ -1,32 +1,46 @@
-# ChatOps-Driven Secure Multi-Stage CI/CD Pipeline
+# ChatOps Approval Pipeline
 
-This project will connect GitHub Actions releases, Slack approvals, deployments,
-and monitoring feedback. A small Flask API is built as a Docker image, scanned,
-published to GHCR, and deployed to staging and production containers on one AWS
-EC2 VM. Slack approval and rollback actions will be handled by a secured Flask
-bridge.
+The current Slack release gate is PR-based: GitHub Actions checks a PR, Vercel
+creates a preview, and Slack sends Approve/Reject buttons to the Vercel function
+at `api/slack-interactions.js`. Approval squash-merges the PR; rejection comments
+on and closes it. Vercel deploys `main` to production after merge.
 
-> **Implementation status:** All 8 project phases are implemented in the
-> repository. Runtime validation still depends on VM configuration; a separate
-> authorized approver must click the Slack approval button before production
-> can be deployed.
+> The existing Flask app, Dockerfile, scans, Flask bridge, and EC2/Ansible
+> deployment files remain in the repository. The legacy Slack-to-EC2 approval
+> path is disabled; it is not used by the PR approval flow.
+
+See [`docs/slack-setup.md`](docs/slack-setup.md) for the Vercel environment,
+Slack URL, and GitHub token configuration.
 
 ## Repository structure
 
 ```text
 .
 ├── .github/
+│   ├── scripts/
+│   │   ├── vercel-deployment-notify.py
+│   │   ├── vercel-uptime-monitor.js
+│   │   └── vercel-uptime-monitor.test.js
 │   └── workflows/
-│       ├── pipeline.yml              # Push/PR/manual checks, scans, build, staging and approval
+│       ├── pipeline.yml              # Existing checks, scans, build and staging
 │       ├── security-notify.yml       # Trusted Slack notice when Trivy blocks a release
-│       └── production.yml            # Signed production deploy/rollback dispatch
+│       ├── production.yml            # Retained EC2 deploy/rollback dispatch
+│       ├── notify-slack.yml          # Vercel preview approval and production confirmation
+│       ├── vercel-uptime.yml         # Scheduled Vercel health monitoring
+│       └── test-vercel-bridge.yml    # Jest and npm audit
+├── api/
+│   ├── slack-interactions.js         # Vercel Slack signature and PR decision endpoint
+│   ├── slack-audit.js                # Approver-only /audit slash command
+│   ├── slack-security.js             # Shared raw-body signature verification
+│   ├── slack-interactions.test.js    # Jest tests for approval and rollback
+│   └── slack-audit.test.js           # Audit command tests
 ├── app/
 │   ├── __init__.py
 │   └── main.py                       # Flask API and Prometheus metrics endpoint
 ├── tests/
 │   ├── conftest.py
 │   ├── test_app.py                   # API and metrics tests
-│   └── test_bridge.py                # Slack signature, authorization and dispatch tests
+│   └── test_bridge.py                # Legacy Slack signature and dispatch tests
 ├── bridge/
 │   ├── app.py                        # Slack commands and interactive action endpoints
 │   ├── requirements.txt
@@ -60,6 +74,8 @@ bridge.
 ├── .dockerignore
 ├── .gitignore
 ├── Dockerfile                        # Minimal, non-root application image
+├── package.json                      # Vercel function dependencies and Jest command
+├── package-lock.json
 ├── pytest.ini                        # Pytest and coverage threshold settings
 ├── requirements.txt                  # Application and test dependencies
 └── README.md
@@ -67,34 +83,40 @@ bridge.
 
 ## What each part will do
 
+- **`api/`** — Verify Slack requests, process PR decisions and authorized Vercel
+  rollbacks, display audit entries privately, and record actions in Upstash.
+- **`.github/workflows/notify-slack.yml`** — Post PR approval buttons after a
+  successful Vercel preview and green required checks; post production
+  confirmation after a successful Vercel deployment.
+- **`.github/workflows/vercel-uptime.yml`** — Poll the Vercel production health
+  URL every five minutes and post DOWN/RECOVERED alerts to Slack.
+
 - **`.github/workflows/`** — Run secret scanning, tests, image scanning,
-  publishing, staging deployment, and separately dispatched production actions.
+  publishing, staging deployment, and Vercel Slack notifications. The separate
+  production workflow remains only for legacy EC2 operations.
 - **`app/` and `tests/`** — Provide the sample API and its automated tests.
 - **`bridge/`** — Verify Slack requests, enforce roles and approval rules, record
-  actions, and ask GitHub Actions to deploy or roll back.
+  legacy EC2 actions. It is not the active Slack PR approval endpoint.
 - **`ansible/`** — Deploy a chosen GHCR image tag to the staging or production
   container and check application health.
-- **`monitoring/`** — Scrape application metrics, evaluate alerts, send Slack
-  notifications, and show a Grafana dashboard.
+- **`monitoring/`** — Retained EC2 Prometheus/Alertmanager/Grafana stack. Vercel
+  production uptime is monitored independently by the scheduled GitHub Action.
 - **`docs/`** — Explain system architecture, setup, demo steps, and recovery
   from common problems.
 
 ## Implementation phases
 
-1. Repository structure — complete
-2. Flask app, metrics, and tests — complete
-3. GitHub Actions workflows — complete
-4. Slack bridge — complete
-5. Ansible deployments — complete
-6. Monitoring stack — complete
-7. Slack and AWS VM setup — complete
-8. Demo script and troubleshooting — complete
+The original Flask/EC2 phases remain in the repository. Phase 2A adds the
+separate Vercel PR decision endpoint without replacing those components.
 
-The deployment playbooks, monitoring configuration, and operator documentation
-are included. Follow the VM setup guide to start the bridge and monitoring
-stack; production deployment remains protected by the four-eyes approval.
+The deployment playbooks, monitoring configuration, and VM documentation
+remain for the legacy EC2 stack. Configure the active Vercel approval flow
+using [`docs/slack-setup.md`](docs/slack-setup.md).
 
-## Pipeline behavior
+## Legacy EC2 pipeline behavior
+
+The following describes the retained EC2 pipeline only. Its old Slack
+production-approval message has been removed; PR approvals now use Vercel.
 
 - Pushes and pull requests run Gitleaks, pytest with the 80% coverage gate, and
   Trivy scans of dependency manifests and the built image. Trivy blocks the
@@ -103,9 +125,8 @@ stack; production deployment remains protected by the four-eyes approval.
   runs. The untrusted pull-request workflow never receives the Slack token.
 - Pull requests are tested and scanned but do not publish or deploy.
 - A successful push or manual run on the default branch builds once, scans that
-  image, then publishes that same image to GHCR and deploys it to staging. After
-  the staging health check, Slack receives the approval request with release
-  details.
+  image, then publishes that same image to GHCR and deploys it to staging. This
+  retained EC2 path no longer posts production approval buttons to Slack.
 - Production deploys and rollbacks use `production.yml`. It accepts only a
   short-lived HMAC-signed dispatch from the bridge; deploy tags must match the
   approved commit SHA. Rollback asks Ansible to use the saved previous tag.
@@ -134,12 +155,20 @@ The bridge uses the same HMAC secret as the production workflow. See
 [`docs/vm-setup.md`](docs/vm-setup.md#configure-github-actions-cloud-access)
 for the AWS role setup.
 
+The active Vercel PR-approval variables and Slack settings are documented in
+[`docs/slack-setup.md`](docs/slack-setup.md). The old AWS secrets above only
+serve the retained EC2 pipeline.
+
 ## GitHub Secrets and Variables
 
 | Secret or variable | Purpose |
 | --- | --- |
 | `SLACK_BOT_TOKEN` | Slack bot token used to post and update messages |
 | `SLACK_CHANNEL_ID` | Release approval channel ID |
+| `VERCEL_TOKEN` | Vercel deployment lookup and project rollback API |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Persistent uptime state and audit entries |
+| `UPTIME_CHECK_URL` | HTTPS health endpoint checked by the scheduled monitor |
+| `VERCEL_PROJECT_ID`, `VERCEL_TEAM_ID` | Vercel project/team identifiers; team ID is optional |
 | `DEPLOY_HOST` | VM public IP or DNS name |
 | `DEPLOY_USER` | Dedicated SSH deployment account |
 | `DEPLOY_SSH_KEY` | Private Ed25519 deployment key |
@@ -170,13 +199,11 @@ docker build -t chatops-api:local .
 docker run --rm -p 5000:5000 -e APP_VERSION=local chatops-api:local
 ```
 
-## Slack bridge
+## Legacy Slack bridge
 
-The bridge handles signed Slack slash commands and button clicks. It checks
-workspace and user roles, blocks self-approval, expires approval buttons after
-30 minutes, prevents replay, records a JSON Lines audit log, and signs
-production workflow-dispatch requests. Its persistent SQLite database also
-prevents handling one approval message more than once.
+The Flask bridge is retained for the EC2 example only. The active PR approval,
+Vercel rollback, and `/audit` routes are the Vercel functions in `api/`; do not
+configure the Slack app to send those clicks or commands to this bridge.
 
 Configure these values as environment variables (or in a protected,
 uncommitted environment file on the VM):
@@ -209,9 +236,9 @@ Build the bridge image from the repository root for a local test:
 docker build -f bridge/Dockerfile -t chatops-bridge:local .
 ```
 
-On the VM, the monitoring Compose stack also runs the bridge so Alertmanager
-can reach it over the private Compose network. Caddy exposes only the Slack
-endpoints on HTTPS; port 8080 remains bound to localhost:
+On the VM, the retained EC2 monitoring Compose stack runs the bridge so
+Alertmanager can reach it over the private Compose network. Caddy exposes only
+the legacy Slack endpoints on HTTPS; port 8080 remains bound to localhost:
 
 ```bash
 cd /srv/chatops/monitoring
@@ -265,8 +292,8 @@ and swaps the current and previous tag files after success.
 
 ## Monitoring stack
 
-Prometheus scrapes staging on port 5001 and production on port 5000. The
-Docker Compose stack exposes local-only ports for Prometheus (`9090`),
+Prometheus scrapes the retained EC2 staging and production containers on ports
+5001 and 5000. The Docker Compose stack exposes local-only ports for Prometheus (`9090`),
 Alertmanager (`9093`), and Grafana (`3000`). Grafana is provisioned with
 Prometheus and the ChatOps request, error, latency, and availability dashboard.
 
@@ -282,11 +309,10 @@ sudo install -m 600 monitoring/monitoring.env.example /etc/chatops/monitoring.en
 
 Keep `/etc/chatops` restricted to root. Configure
 `/etc/chatops/monitoring.env` with a strong `GRAFANA_ADMIN_PASSWORD`. The bridge
-environment file must include `SLACK_CHANNEL_ID` and the Slack bot token. The
-bridge posts alert messages through Slack's API and adds a real Block Kit
-rollback button for firing production alerts when a production tag is recorded.
-The button uses the same signed Slack interaction path and developer allow-list
-as `/rollback`; stale alerts cannot roll back a newer production version.
+environment file must include `SLACK_CHANNEL_ID` and the Slack bot token only
+if the legacy EC2 alert path is enabled. Its old rollback buttons are not the
+active Vercel rollback path. Vercel production uptime alerts, rollback, and
+audit display are documented in [`docs/slack-setup.md`](docs/slack-setup.md).
 
 Build, start, and inspect the monitoring/bridge stack:
 
@@ -303,9 +329,10 @@ The alert rules cover:
 - `ChatOpsErrorRateHigh`: HTTP 4xx/5xx error rate above 5% for 2 minutes.
 - `ChatOpsLatencyHigh`: p95 request latency above 1 second for 2 minutes.
 
-Alertmanager sends authenticated firing and resolved webhooks to the bridge.
-The bridge posts them to the configured Slack channel and only adds a rollback
-button for a firing production alert with a current and previous production SHA.
+The retained Alertmanager rules cover EC2 application health and resource
+metrics. Vercel production uptime is monitored independently by the scheduled
+GitHub Actions workflow; its DOWN/RECOVERED alerts and rollback button use the
+Vercel API endpoint.
 
 ## Slack and VM setup
 
