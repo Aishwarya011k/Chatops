@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -5,6 +6,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import urlsplit
 
 
 GITHUB_API = "https://api.github.com"
@@ -48,6 +50,67 @@ def github_get(path):
     if not token:
         raise RuntimeError("GITHUB_TOKEN is unavailable.")
     return api_request(f"{GITHUB_API}{path}", token)
+
+
+def open_pr_for_sha(repo, sha, default_branch):
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    associated_prs = github_get(f"/repos/{encoded_repo}/commits/{sha}/pulls")
+    return next(
+        (
+            candidate
+            for candidate in associated_prs
+            if candidate.get("state") == "open"
+            and candidate.get("head", {}).get("sha") == sha
+            and candidate.get("base", {}).get("ref") == default_branch
+        ),
+        None,
+    )
+
+
+def vercel_preview_url(repo, pr_number, inspector_url):
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    comments = github_get(
+        f"/repos/{encoded_repo}/issues/{pr_number}/comments?per_page=100"
+    )
+    for comment in reversed(comments):
+        if comment.get("user", {}).get("login") != "vercel[bot]":
+            continue
+        body = comment.get("body", "")
+        for line in body.splitlines():
+            if not line.startswith("[vc]: "):
+                continue
+            parts = line.split(":", maxsplit=2)
+            if len(parts) != 3:
+                continue
+            encoded_payload = parts[2].strip()
+            padding = "=" * (-len(encoded_payload) % 4)
+            try:
+                metadata = json.loads(
+                    base64.b64decode(
+                        encoded_payload + padding,
+                        altchars=b"-_",
+                        validate=True,
+                    )
+                )
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(metadata, dict):
+                continue
+            projects = metadata.get("projects", [])
+            if not isinstance(projects, list):
+                continue
+            for project in projects:
+                if not isinstance(project, dict):
+                    continue
+                if project.get("inspectorUrl") != inspector_url:
+                    continue
+                preview_url = project.get("previewUrl", "")
+                parsed = urlsplit(preview_url)
+                if parsed.scheme == "https" and parsed.netloc:
+                    return preview_url
+    raise RuntimeError(
+        f"Vercel preview URL for PR #{pr_number} was not found in its deployment comment."
+    )
 
 
 def check_status(repo, sha, required):
@@ -123,7 +186,7 @@ def post_slack(text, blocks):
         raise RuntimeError(f"Slack rejected the message: {response.get('error')}")
 
 
-def notify_preview(event, repo):
+def notify_preview(event, repo, pr=None):
     deployment = event.get("deployment") or {}
     status = event.get("deployment_status") or {}
     environment = str(deployment.get("environment", "")).lower()
@@ -139,21 +202,9 @@ def notify_preview(event, repo):
     if not isinstance(preview_url, str) or not preview_url.startswith("https://"):
         raise RuntimeError("Vercel preview deployment has no HTTPS environment URL.")
 
-    encoded_repo = urllib.parse.quote(repo, safe="/")
-    associated_prs = github_get(
-        f"/repos/{encoded_repo}/commits/{sha}/pulls"
-    )
     default_branch = os.environ.get("DEFAULT_BRANCH", "main")
-    pr = next(
-        (
-            candidate
-            for candidate in associated_prs
-            if candidate.get("state") == "open"
-            and candidate.get("head", {}).get("sha") == sha
-            and candidate.get("base", {}).get("ref") == default_branch
-        ),
-        None,
-    )
+    if pr is None:
+        pr = open_pr_for_sha(repo, sha, default_branch)
     if not pr:
         print("No open PR for this preview SHA; no approval message was posted.")
         return
@@ -248,6 +299,67 @@ def notify_production(event, repo):
     print(f"Posted production deployment confirmation for {sha[:12]}.")
 
 
+def notify_vercel_status(event, repo):
+    if event.get("context") != "Vercel" or event.get("state") != "success":
+        print("Skipping non-successful or non-Vercel commit status.")
+        return
+
+    sha = event.get("sha", "")
+    if len(sha) != 40 or any(character not in "0123456789abcdef" for character in sha):
+        raise RuntimeError("Vercel status has no valid commit SHA.")
+
+    target_url = event.get("target_url", "")
+    parsed_target = urlsplit(target_url)
+    if parsed_target.scheme != "https" or parsed_target.hostname not in {
+        "vercel.com",
+        "www.vercel.com",
+    }:
+        raise RuntimeError("Vercel status has no valid deployment details URL.")
+
+    default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+    pr = open_pr_for_sha(repo, sha, default_branch)
+    if pr:
+        preview_url = vercel_preview_url(repo, pr["number"], target_url)
+        notify_preview(
+            {
+                "deployment": {"environment": "Preview", "sha": sha},
+                "deployment_status": {
+                    "state": "success",
+                    "environment_url": preview_url,
+                },
+            },
+            repo,
+            pr=pr,
+        )
+        return
+
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    encoded_branch = urllib.parse.quote(default_branch, safe="")
+    reference = github_get(
+        f"/repos/{encoded_repo}/git/ref/heads/{encoded_branch}"
+    )
+    if reference.get("object", {}).get("sha") != sha:
+        print("Vercel status is not for the current default-branch commit; skipping.")
+        return
+
+    production_url = os.environ.get("UPTIME_CHECK_URL", "")
+    parsed_production = urlsplit(production_url)
+    if parsed_production.scheme != "https" or not parsed_production.netloc:
+        raise RuntimeError(
+            "UPTIME_CHECK_URL must be configured as the HTTPS production health URL."
+        )
+    notify_production(
+        {
+            "deployment": {"environment": "Production", "sha": sha},
+            "deployment_status": {
+                "state": "success",
+                "environment_url": production_url,
+            },
+        },
+        repo,
+    )
+
+
 def main():
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -256,19 +368,7 @@ def main():
     with open(event_path, encoding="utf-8") as event_file:
         event = json.load(event_file)
 
-    status = event.get("deployment_status") or {}
-    if status.get("state") != "success":
-        print("Skipping deployment that did not succeed.")
-        return
-
-    deployment = event.get("deployment") or {}
-    environment = str(deployment.get("environment", "")).lower()
-    if "preview" in environment:
-        notify_preview(event, repo)
-    elif "production" in environment:
-        notify_production(event, repo)
-    else:
-        print(f"Skipping unrecognized Vercel environment: {environment or 'unknown'}")
+    notify_vercel_status(event, repo)
 
 
 if __name__ == "__main__":
