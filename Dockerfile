@@ -1,12 +1,13 @@
-FROM python:3.12-slim
+FROM python:3.12-alpine
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /srv/app
 
-RUN groupadd --gid 10001 appuser \
-    && useradd --uid 10001 --gid appuser --create-home appuser
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 appuser \
+    && adduser -S -D -H -u 10001 -G appuser appuser
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
