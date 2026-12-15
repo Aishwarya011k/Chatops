@@ -120,7 +120,7 @@ jobs:
           IMAGE_REF: ${{ steps.image_meta.outputs.image_ref }}
         run: docker build --pull --tag "$IMAGE_REF" .
       - name: Scan dependency manifests with Trivy
-        uses: aquasecurity/trivy-action@v0.32.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -131,7 +131,7 @@ jobs:
           output: trivy-fs.json
           exit-code: "0"
       - name: Scan built image with Trivy
-        uses: aquasecurity/trivy-action@v0.32.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: ${{ steps.image_meta.outputs.image_ref }}
