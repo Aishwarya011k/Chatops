@@ -10,6 +10,7 @@ bridge.
 > repository. Runtime validation still depends on VM configuration; a separate
 > authorized approver must click the Slack approval button before production
 > can be deployed.
+> testing is going on
 
 ## Repository structure
 
