@@ -102,3 +102,10 @@ docker compose logs -f slack-bot
 
 The bot refuses to start if a required Slack or GitHub token is missing or has
 the wrong Slack token type. Keep `.env` private and never commit real tokens.
+
+## Demo PR
+
+Open a small PR from the developer account after the bot and Actions secrets
+are configured. Wait for all four required checks to pass; the notifier then
+posts the approval card in the configured Slack channel. Leave the PR open for
+the approval demo.
