@@ -10,4 +10,5 @@ htmlcov/
 *.egg-info/
 node_modules/
 coverage/
+/data/
 monitoring/alertmanager/secrets/alertmanager_webhook_token

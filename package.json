@@ -1,12 +1,13 @@
 {
-  "name": "chatops-vercel-approval",
+  "name": "chatops-approval-bot",
   "private": true,
   "scripts": {
-    "test:bridge": "jest --runInBand"
+    "test": "jest --runInBand",
+    "test:bot": "jest --runInBand bot/*.test.js"
   },
   "dependencies": {
-    "@upstash/redis": "1.41.1",
-    "@vercel/functions": "4.0.1"
+    "@slack/bolt": "^4.4.0",
+    "better-sqlite3": "^12.2.0"
   },
   "devDependencies": {
     "jest": "30.5.2"
