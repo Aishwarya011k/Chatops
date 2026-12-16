@@ -1,59 +1,58 @@
-# Three-minute Vercel ChatOps demo
+# Four-Minute Demo
 
-Before the demo, open the GitHub PR, GitHub Actions, Vercel production URL, and
-the Slack release channel. Use two Slack accounts: a developer and an
-authorized approver. For the uptime test, use a non-critical demo deployment
-and make sure it has at least two production deployments so rollback is
-available.
+Before presenting, configure the Slack app and GitHub Actions secrets, start the
+bot, and open two demo PRs from the developer account. Have a separate approver
+Slack account ready. The initial bot rollout must already be merged to `main`;
+the first PR cannot receive a notifier workflow that is not yet on the default
+branch.
 
-## 0:00-0:30 - Explain the problem
+## 0:00-0:30 - Problem
 
-Say:
+Say: "Reviews, CI results, and approval decisions are scattered. This pipeline
+keeps CI authoritative in GitHub and gives the authorized approver a clear,
+auditable decision in Slack. Nothing is deployed; merge to `main` is the end of
+this flow."
 
-> CI results, release approvals, production health, and recovery are easy to
-> miss when they live in separate tools. This project puts the approval and
-> uptime actions in Slack, while GitHub checks and Vercel enforce the work.
+## 0:30-1:05 - PR and checks
 
-## 0:30-1:00 - Show the PR approval
+Open the developer PR. Show Gitleaks, Unit tests and coverage, npm audit, and
+Build and scan image and dependencies passing. Point out the change summary and
+that merge is still gated by GitHub branch rules.
 
-Show the PR checks and the Vercel preview. In Slack, point out the PR link,
-author, commit SHA, preview link, and Approve/Reject buttons. Explain that only
-an authorized person other than the PR author can decide.
+## 1:05-1:35 - Slack card and self-approval denial
 
-Click **Approve** with the approver account. Show the message change to
-`Approved by <name> ... merging...`, then show the PR merged and the
-`Deployed to production` message with the live URL and version.
+Show the card's title, number, author, GitHub link, changed-file count, check
+results, and buttons. Click Approve using the PR author's Slack account. Show
+the private "You cannot decide on your own change" denial and that the card is
+unchanged.
 
-## 1:00-1:45 - Show uptime alerts
+## 1:35-2:25 - Approval by a second person
 
-Open **GitHub → Actions → Vercel production uptime → Run workflow**. For a
-controlled demo only, temporarily set the repository variable `UPTIME_CHECK_URL`
-to a known HTTPS URL that returns 404, such as
-`https://<demo-domain>/__demo-intentional-404__`, then run the workflow twice.
-The first failed probe is held as a transient; the second posts a DOWN alert.
-Show the `Rollback production` button.
+Have the different authorized approver click Approve. Show the updated message
+with the approver, time, "Merged into main," and merge commit link. Refresh the
+PR and show its squash-merged state.
 
-Restore `UPTIME_CHECK_URL` to the healthy `/health` endpoint and run the
-workflow once. Show the RECOVERED message and the original DOWN message with
-its buttons removed. Do not run this test against a production system where a
-temporary alert would be disruptive.
+## 2:25-3:10 - Reject
 
-## 1:45-2:30 - Demonstrate rollback
+Open the second PR and wait for CI. Have the approver click Reject. Show the
+rejection comment, closed-but-not-merged PR, and updated Slack message.
 
-For a real rollback demonstration, use a non-critical Vercel project with an
-eligible previous production deployment. Have an approver click **Rollback
-production** and confirm the Slack dialog. Show `Rollback started by ...` and
-verify that Vercel points production to the selected previous deployment.
+## 3:10-3:40 - Audit
 
-Unauthorized users receive an ephemeral denial; they cannot change the alert.
+Run `/audit` as the approver. Show the latest ten events in the private reply,
+including approve, reject, and the denied self-decision.
 
-## 2:30-3:00 - Show the audit log
+## 3:40-4:00 - Close
 
-In Slack, run `/audit` as an authorized approver. Show the ephemeral list of
-the latest ten events, including the rollback actor, target deployment, result,
-and timestamp. Explain that events are stored in Upstash under
-`chatops:approval:audit` and are also written to Vercel Function Logs.
+Say: "The bot revalidates the PR head and checks before acting. If the bot is
+offline, the PR can still be merged manually in GitHub under the same branch
+rules."
 
-Finish by noting that the monitor runs every five minutes and alerts after two
-consecutive failed checks. GitHub scheduled runs are best-effort and can be
-delayed.
+## Backup screenshots
+
+- PR checks showing all required jobs green.
+- Slack card showing the PR details and Approve/Reject controls.
+- Private self-approval denial with the original card unchanged.
+- Approved Slack message and merged PR with its merge commit.
+- Rejected Slack message, rejection comment, and closed PR.
+- Private `/audit` response showing the decision events.

@@ -2,62 +2,38 @@
 
 ```mermaid
 flowchart LR
-    Dev[Developer] -->|push branch and open PR| GH[GitHub repository]
-    GH -->|pull_request checks| GHA[Existing GitHub Actions CI]
-    GHA -->|Gitleaks, tests, Trivy| Gate[Required checks]
-    GH -->|preview deployment status| Notify[notify-slack workflow]
-    VercelPreview[Vercel preview] -->|HTTPS preview URL| Notify
-    Gate --> Notify
-    Notify -->|Approve / Reject with repo, PR, head SHA| Slack[Slack]
+    Dev[Developer] --> PR[Pull request to main]
+    PR --> CI[GitHub Actions CI]
+    CI --> Gates[Gitleaks / pytest + coverage / Jest / npm audit / Trivy]
+    Gates -->|all required checks pass| Notify[Trusted workflow_run notifier]
+    Notify -->|PR card with SHA and buttons| Slack[Slack channel]
+    Slack -->|Socket Mode event| Bot[Slack Bolt bot]
+    Bot --> Validate[Authorize / identify author / TTL / PR SHA / checks]
+    Validate --> Lock[(SQLite atomic decision lock)]
+    Validate -->|read PR and checks| GH[GitHub API]
+    Lock -->|Approve: squash merge| GH
+    Lock -->|Reject: comment and close| GH
+    GH --> Main[main]
+    Bot -->|audit every action| Audit[(SQLite audit events)]
+    Slack -->|/audit command| Bot
+    Bot -->|private latest ten events| Slack
 
-    Slack -->|signed raw request| API[Vercel /api/slack-interactions]
-    API -->|waitUntil background work| Work[Validate and decide]
-    API -->|signature, allow-list, four-eyes, expiry| Work
-    Work -->|decision lock and JSONL audit| Redis[Upstash Redis + Vercel logs]
-    Work -->|read PR and check runs| GH
-    Work -->|squash merge or comment and close| GH
-    GH -->|merge to main| Main[main]
-    Main -->|production deployment| VercelProd[Vercel production]
-    VercelProd -->|deployment_status success| Notify
-    Notify -->|live URL and version| Slack
-    Uptime[GitHub Actions uptime monitor, every 5 minutes] -->|HTTPS health probe| VercelProd
-    Uptime -->|state, rollback context, audit| Redis
-    Uptime -->|DOWN / RECOVERED, rollback button| Slack
-    Slack -->|signed rollback click| API
-    API -->|approver check, active-alert check, audit| Redis
-    API -->|rollback previous production deployment| VercelAPI[Vercel REST API]
-    Slack -->|/audit command| AuditAPI[Vercel /api/slack-audit]
-    AuditAPI -->|approver-only recent events| Redis
-
-    subgraph Legacy retained, not used for Slack PR approval
-        OldCI[Existing EC2 staging pipeline] --> VM[AWS EC2]
-        Flask[Flask bridge] --> VM
-        Ansible[Ansible deployment and rollback] --> VM
-        Monitoring[Prometheus / Alertmanager / Grafana] --> VM
-    end
+    Sample[Retained Flask sample app] -. separate, no deployment .-> Repo[Repository]
 ```
 
-## Security boundaries
+## Trust boundaries
 
-- Slack signatures use the exact raw request body and a five-minute timestamp
-  window; invalid requests receive HTTP 401.
-- The Vercel function acknowledges Slack immediately and uses `waitUntil` from
-  `@vercel/functions` for work that must continue after the response.
-- Only `APPROVER_IDS` can decide. A Slack-to-GitHub mapping prevents PR authors
-  from deciding their own changes.
-- The Slack message timestamp expires after 30 minutes; the PR head SHA and
-  configured required checks are revalidated before action.
-- Upstash Redis provides atomic one-decision-per-message locking and a durable
-  audit list. Vercel Function Logs also receive one JSON audit line per click.
-- A GitHub Actions schedule probes the configured Vercel health URL every five
-  minutes, alerts after two consecutive failures, and posts a recovery notice.
-- Rollback button values identify an alert, not an arbitrary deployment. The
-  Vercel function checks approver access, active outage state, and the saved
-  production rollback candidate before calling Vercel's rollback API.
-- `/audit` is a signed Slack slash command restricted to approvers; it returns
-  the latest ten audit events ephemerally.
-- A least-privilege GitHub token can read checks and merge/close PRs; branch
-  protection remains enforced by GitHub.
-- The Flask bridge and EC2/Ansible stack are retained but are not used by this
-  Vercel PR approval or rollback route. Their Prometheus stack continues to
-  describe the retained EC2 app, not Vercel production uptime.
+- The notifier runs from `workflow_run` after CI completes. It does not check
+  out or execute PR code; Slack secrets are not exposed to pull-request jobs.
+- The bot connects over Slack Socket Mode using `SLACK_APP_TOKEN` and
+  `SLACK_BOT_TOKEN`. There is no public HTTP endpoint or request-signature
+  validation.
+- Every decision rechecks approver membership, the Slack-to-GitHub identity
+  mapping, TTL, PR open state, base branch, head SHA, and required checks.
+- A SQLite transaction claims one decision per Slack card. Audit events and
+  decision locks use the same persistent database volume.
+- The bot's fine-grained GitHub token is limited to this repository. GitHub
+  branch rules remain the final merge gate; Slack approval is not a GitHub code
+  review.
+- A successful approval means only "merged into `main`." No deployment,
+  preview, uptime monitor, or rollback is part of this system.
